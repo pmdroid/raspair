@@ -110,14 +110,8 @@ async fn main() -> Result<()> {
     if let Some(bind) = cli.http_bind {
         cfg.http_bind = bind;
     }
-    // Env override for AcoustID when not in TOML
-    if cfg.acoustid_api_key.is_empty() {
-        if let Ok(k) = std::env::var("ACOUSTID_API_KEY") {
-            cfg.acoustid_api_key = k;
-        }
-    }
-
-    let settings = SettingsStore::new(&cfg);
+    let settings = SettingsStore::open(&cfg)?;
+    settings::apply_to_config(&settings.requested(), &mut cfg);
     let snap = settings.get();
 
     tracing::info!(

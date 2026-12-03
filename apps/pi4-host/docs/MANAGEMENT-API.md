@@ -20,8 +20,11 @@ Recordings live under **`record_dir`**:
 | Pi / Buildroot | `/var/lib/vinyl-bridge/rec` |
 | Config / settings | `GET /api/settings` → `record_dir` |
 
-Runtime settings persist next to the record dir as `settings.json`
-(e.g. `/var/lib/vinyl-bridge/settings.json`).
+Runtime settings persist as a versioned `settings-v1.json` in `state_dir`
+(default `/var/lib/vinyl-bridge`), independent of `record_dir`. The previous
+version is kept as `settings-v1.prev.json`. On first start the TOML values and
+any legacy `settings.json` next to the record dir are imported once and left in
+place. Invalid or unknown fields in `PUT /api/settings` return 400/422 and change nothing.
 
 ## Smoke (curl)
 
