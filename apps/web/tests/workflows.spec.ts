@@ -1,5 +1,11 @@
 import { mkdir } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
+import { fakeApi } from "./fake-api";
+
+test.beforeEach(async ({ page }) => {
+  await fakeApi(page, { claimed: true, authenticated: true });
+  await page.addInitScript(() => localStorage.setItem("raspair-setup", "done"));
+});
 
 test("recording is independent of speaker playback and adds a library entry", async ({ page }) => {
   await page.goto("/");
@@ -63,18 +69,6 @@ test("library search, boundaries, playback and a FLAC download work", async ({ p
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("Sunday take.flac");
   expect(await download.failure()).toBeNull();
-});
-
-test("setup saves the selected board and opens Listen", async ({ page }) => {
-  await page.goto("/#device-setup");
-  await page.getByLabel("Audio board", { exact: true }).selectOption("HiFiBerry DAC+ ADC");
-  for (let step = 0; step < 3; step++)
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
-  await expect(page.locator(".setup-summary")).toContainText("HiFiBerry DAC+ ADC");
-  await page.getByRole("button", { name: "Start listening", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Your listening room" })).toBeVisible();
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect(page.getByLabel("Audio board", { exact: true })).toHaveValue("HiFiBerry DAC+ ADC");
 });
 
 test("capture the complete responsive mock and check for overflow", async ({ page }, testInfo) => {

@@ -3,7 +3,8 @@ import { Check, Cpu, Disc3, Library, Pause, Play, Radio, Settings2, X } from "lu
 import Listen from "./Listen";
 import Recordings from "./Recordings";
 import Settings from "./Settings";
-import Setup from "./Setup";
+import Setup, { request, setupDone } from "./Setup";
+import type { Access } from "./Setup";
 import { Artwork } from "./components";
 import { initialTracks, loadSettings, time } from "./model";
 import type { Page, Settings as DeviceSettings, Track } from "./model";
@@ -25,6 +26,8 @@ function currentPage(): Page {
 
 export default function App() {
   const [page, setPage] = useState(currentPage);
+  const [access, setAccess] = useState<Access | null>(null);
+  const [unreachable, setUnreachable] = useState(false);
   const [settings, setSettings] = useState(loadSettings);
   const [tracks, setTracks] = useState(initialTracks);
   const [recording, setRecording] = useState(false);
@@ -37,6 +40,11 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState(0);
   const audio = useRef<HTMLAudioElement>(null);
+  const ready = access?.authenticated && setupDone();
+  useEffect(
+    () => void request<Access>("/api/access").then(setAccess, () => setUnreachable(true)),
+    [],
+  );
   useEffect(() => {
     const change = () => setPage(currentPage());
     window.addEventListener("hashchange", change);
@@ -156,7 +164,15 @@ export default function App() {
           </div>
         </header>
         <main id="main" tabIndex={-1}>
-          {page === "Listen" && (
+          {!access && (
+            <p role={unreachable ? "alert" : undefined}>
+              {unreachable ? "RaspAir could not be reached. Reload to try again." : "Connecting…"}
+            </p>
+          )}
+          {access && !ready && page !== "Device setup" && (
+            <Setup access={access} onAccess={setAccess} finish={() => navigate("Listen")} />
+          )}
+          {ready && page === "Listen" && (
             <Listen
               settings={settings}
               recording={recording}
@@ -186,10 +202,10 @@ export default function App() {
               play={(track) => void play(track)}
             />
           )}
-          {page === "Recordings" && (
+          {ready && page === "Recordings" && (
             <Recordings tracks={tracks} play={(track) => void play(track)} save={saveTrack} />
           )}
-          {page === "Settings" && (
+          {ready && page === "Settings" && (
             <Settings
               settings={settings}
               recording={recording}
@@ -197,7 +213,8 @@ export default function App() {
               setup={() => navigate("Device setup")}
             />
           )}
-          {page === "Device setup" &&
+          {access &&
+            page === "Device setup" &&
             (recording ? (
               <div className="empty-state">
                 <Disc3 size={32} />
@@ -206,12 +223,7 @@ export default function App() {
                 <button onClick={() => navigate("Listen")}>Back to Listen</button>
               </div>
             ) : (
-              <Setup
-                settings={settings}
-                finish={(next) => {
-                  if (saveSettings(next)) navigate("Listen");
-                }}
-              />
+              <Setup access={access} onAccess={setAccess} finish={() => navigate("Listen")} />
             ))}
         </main>
         <footer className="page-footer">
