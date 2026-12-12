@@ -510,3 +510,112 @@ fn apply_gain_inplace(pcm: &mut [u8], format: &PcmFormat, gain: f64) {
     pcm.copy_from_slice(&format.encode(&scaled));
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn publisher(format: PcmFormat, capacity: usize) -> Publisher {
+        let (tx, _) = broadcast::channel(capacity);
+        Publisher { tx, last_rms: Arc::new(RwLock::new(-120.0)), format, epoch: 0, next_frame: 0 }
+    }
+
+    fn handle(p: &Publisher) -> CaptureHandle {
+        CaptureHandle {
+            tx: p.tx.clone(),
+            last_rms_dbfs: p.last_rms.clone(),
+            running: Arc::new(AtomicBool::new(true)),
+            backend: Arc::new(RwLock::new("test")),
+        }
+    }
+
+    fn block(event: PcmEvent) -> PcmBlock {
+        match event {
+            PcmEvent::Block(b) => b,
+            PcmEvent::Gap(g) => panic!("unexpected gap {g:?}"),
+        }
+    }
+
+    #[test]
+    fn extreme_vectors_round_trip_in_every_container() {
+        let cases = [
+            (16, Container::S16Le, vec![0x00, 0x80], vec![0xff, 0x7f]),
+            (24, Container::S24Le3, vec![0x00, 0x00, 0x80], vec![0xff, 0xff, 0x7f]),
+            (24, Container::S24LeMsbIn32, vec![0x00, 0x00, 0x00, 0x80], vec![0x00, 0xff, 0xff, 0x7f]),
+        ];
+        for (bits, container, min_bytes, max_bytes) in cases {
+            let format = PcmFormat { sample_rate: 48_000, channels: 2, bits, container };
+            let (min, max) = (-(1i32 << (bits - 1)), (1i32 << (bits - 1)) - 1);
+            let samples = vec![min, max, max, min, 0, -1, 1, min + 1, max - 1, 0];
+            let pcm = format.encode(&samples);
+            assert_eq!(pcm.len(), samples.len() / 2 * format.frame_bytes(), "{container:?}");
+            assert_eq!(&pcm[..container.bytes()], &min_bytes[..], "{container:?}");
+            assert_eq!(&pcm[container.bytes()..2 * container.bytes()], &max_bytes[..], "{container:?}");
+            assert_eq!(format.decode(&pcm), samples, "{container:?}");
+            assert!(format.rms_dbfs(&format.encode(&[min, min])).abs() < 1e-9, "{container:?}");
+        }
+        assert_eq!(PcmFormat::capture(48_000, 2, 24).container, Container::S24LeMsbIn32);
+        assert_eq!(PcmFormat::capture(48_000, 2, 16).container, Container::S16Le);
+    }
+
+    #[test]
+    fn frame_positions_follow_frames_at_every_rate() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let format = PcmFormat::capture(rate, 2, 24);
+            let mut p = publisher(format, 64);
+            let mut sub = handle(&p).subscribe();
+            let sizes = [frames_per_block(rate), 1, 7, frames_per_block(rate) * 3];
+            let mut expected = 0u64;
+            for frames in sizes {
+                p.publish(vec![0u8; frames as usize * format.frame_bytes()]);
+                let b = block(sub.try_recv().unwrap());
+                assert_eq!((b.epoch, b.first_frame, b.frames, b.format), (0, expected, frames, format), "{rate}");
+                expected = b.end_frame();
+            }
+            assert_eq!(expected, sizes.iter().map(|&f| f as u64).sum::<u64>());
+        }
+    }
+
+    #[test]
+    fn restart_and_misaligned_blocks_are_gaps_for_every_subscriber() {
+        let format = PcmFormat::capture(48_000, 2, 16);
+        let mut p = publisher(format, 64);
+        let h = handle(&p);
+        let mut subs = [h.subscribe(), h.subscribe()];
+        p.publish(vec![0u8; 480 * 4]);
+        p.restart();
+        p.publish(vec![0u8; 480 * 4]);
+        p.publish(vec![0u8; 3]);
+        p.publish(vec![0u8; 480 * 4]);
+        for sub in &mut subs {
+            assert_eq!(block(sub.try_recv().unwrap()).first_frame, 0);
+            assert!(matches!(sub.try_recv().unwrap(), PcmEvent::Gap(Gap { expected: Some((0, 480)), resumed: (1, 0) })));
+            assert_eq!(block(sub.try_recv().unwrap()).epoch, 1);
+            assert!(matches!(sub.try_recv().unwrap(), PcmEvent::Gap(Gap { expected: Some((1, 480)), resumed: (2, 0) })));
+            assert_eq!(block(sub.try_recv().unwrap()).epoch, 2);
+            assert!(sub.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn lagging_subscriber_sees_gap_instead_of_spliced_audio() {
+        let format = PcmFormat::capture(48_000, 2, 16);
+        let mut p = publisher(format, 2);
+        let mut sub = handle(&p).subscribe();
+        for _ in 0..5 {
+            p.publish(vec![0u8; 480 * 4]);
+        }
+        match sub.recv().await.unwrap() {
+            PcmEvent::Gap(gap) => assert_eq!(gap, Gap { expected: None, resumed: (0, 3 * 480) }),
+            PcmEvent::Block(b) => panic!("lag hidden; got block at {}", b.first_frame),
+        }
+        assert_eq!(block(sub.recv().await.unwrap()).first_frame, 3 * 480);
+        assert_eq!(block(sub.recv().await.unwrap()).first_frame, 4 * 480);
+        for _ in 0..4 {
+            p.publish(vec![0u8; 480 * 4]);
+        }
+        match sub.recv().await.unwrap() {
+            PcmEvent::Gap(gap) => assert_eq!(gap, Gap { expected: Some((0, 5 * 480)), resumed: (0, 7 * 480) }),
+            PcmEvent::Block(b) => panic!("lag hidden; got block at {}", b.first_frame),
+        }
+    }
+}
