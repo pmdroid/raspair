@@ -8,15 +8,17 @@
 //! (RIFF/data sizes = 0xFFFFFFFF). Wire capture may be 96 kHz S32; we pack and
 //! optionally decimate.
 
+use crate::access::{query_token, Access};
 use crate::capture::{CaptureHandle, PcmEvent};
 use crate::config::Config;
 use axum::body::Body;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 /// Android `CaptureRecorder.CAPTURE_PORT`.
 pub const DEFAULT_STREAM_PORT: u16 = 8088;
@@ -28,10 +30,10 @@ pub const STREAM_BITS: u16 = 24;
 const STREAM_BYTES_PER_SAMPLE: usize = 3;
 
 /// Spawn TCP server on `cfg.stream_port` (default 8088).
-pub fn start_tcp_server(capture: CaptureHandle, cfg: &Config) {
+pub fn start_tcp_server(capture: CaptureHandle, cfg: &Config, access: Arc<Access>) {
     let port = cfg.stream_port;
     tokio::spawn(async move {
-        if let Err(e) = run_tcp_server(capture, port).await {
+        if let Err(e) = run_tcp_server(capture, port, access).await {
             tracing::error!(error = %e, port, "capture stream TCP server failed");
         }
     });
@@ -40,6 +42,7 @@ pub fn start_tcp_server(capture: CaptureHandle, cfg: &Config) {
 async fn run_tcp_server(
     capture: CaptureHandle,
     port: u16,
+    access: Arc<Access>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!(
@@ -51,8 +54,10 @@ async fn run_tcp_server(
     loop {
         let (sock, peer) = listener.accept().await?;
         let cap = capture.clone();
+        let access = access.clone();
+        sock.set_nodelay(true).ok();
         tokio::spawn(async move {
-            if let Err(e) = serve_tcp_client(sock, cap).await {
+            if let Err(e) = serve_tcp_client(sock, cap, &access).await {
                 tracing::debug!(error = %e, %peer, "capture stream client closed");
             }
         });
@@ -60,14 +65,18 @@ async fn run_tcp_server(
 }
 
 async fn serve_tcp_client(
-    mut sock: TcpStream,
+    mut sock: impl AsyncRead + AsyncWrite + Unpin,
     capture: CaptureHandle,
+    access: &Access,
 ) -> anyhow::Result<()> {
     // Drain HTTP request (path ignored; any GET is fine).
     let mut req = [0u8; 1024];
-    let _ = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut req)).await;
-
-    sock.set_nodelay(true).ok();
+    let n = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut req)).await.ok().and_then(Result::ok).unwrap_or(0);
+    let target = String::from_utf8_lossy(&req[..n]).split_whitespace().nth(1).unwrap_or("").to_string();
+    if !access.stream_token_ok(query_token(target.split_once('?').map(|(_, q)| q))) {
+        sock.write_all(b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\n\r\n").await?;
+        return Ok(());
+    }
 
     let preamble = http_and_wav_preamble();
     sock.write_all(&preamble).await?;
@@ -246,6 +255,69 @@ fn pack_to_24le(wire: &[u8], wire_bits: u16) -> Vec<u8> {
                 wire.to_vec()
             } else {
                 Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::tests::{claimed, send, temp_dir};
+    use crate::webapi::LIVE_ROUTES;
+    use axum::http::Method;
+    use axum::routing::get;
+    use parking_lot::RwLock;
+    use std::sync::atomic::AtomicBool;
+
+    fn idle_capture() -> CaptureHandle {
+        let (tx, _) = tokio::sync::broadcast::channel(1);
+        CaptureHandle { tx, last_rms_dbfs: Arc::new(RwLock::new(-120.0)), running: Arc::new(AtomicBool::new(false)), backend: Arc::new(RwLock::new("test")) }
+    }
+
+    async fn raw(access: &Arc<Access>, request: &str) -> String {
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(request.as_bytes()).await.unwrap();
+        let access = access.clone();
+        let task = tokio::spawn(async move { serve_tcp_client(server, idle_capture(), &access).await });
+        let mut out = [0u8; 17];
+        client.read_exact(&mut out).await.unwrap();
+        task.abort();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn legacy_capture_port_requires_the_stream_token() {
+        let (access, cookie) = claimed(&temp_dir()).await;
+        let token = access.stream_token().to_string();
+        for request in ["GET /capture.wav HTTP/1.1\r\n\r\n".to_string(), "GET /capture.wav?t=guess HTTP/1.1\r\n\r\n".into(), format!("GET /capture.wav HTTP/1.1\r\nCookie: {cookie}\r\n\r\n"), format!("GET /capture.wav HTTP/1.1\r\nX: ?t={token}\r\n\r\n"), String::new()] {
+            assert_eq!(raw(&access, &request).await, "HTTP/1.0 401 Unau", "{request}");
+        }
+        for path in ["/capture.wav", "/", "/stream"] {
+            assert_eq!(raw(&access, &format!("GET {path}?t={token} HTTP/1.1\r\n\r\n")).await, "HTTP/1.0 200 OK\r\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_http_stream_alias_requires_a_session_or_stream_token() {
+        let (access, cookie) = claimed(&temp_dir()).await;
+        let mut media = axum::Router::new();
+        for path in LIVE_ROUTES {
+            media = media.route(path, get(|| async { "RIFF" }));
+        }
+        let app = crate::access::restrict_origins(crate::access::protect(media, &access, true));
+        let token = format!("t={}", access.stream_token());
+        for path in LIVE_ROUTES {
+            for (uri, headers, want) in [
+                (path.to_string(), vec![], StatusCode::UNAUTHORIZED),
+                (format!("{path}?t=guess"), vec![], StatusCode::UNAUTHORIZED),
+                (format!("{path}?{token}"), vec![("origin", "http://evil.example")], StatusCode::FORBIDDEN),
+                (format!("{path}?{token}"), vec![], StatusCode::OK),
+                (path.to_string(), vec![("cookie", cookie.as_str())], StatusCode::OK),
+            ] {
+                let (code, _, body) = send(&app, Method::GET, &uri, &headers, "").await;
+                assert_eq!(code, want, "{uri}");
+                assert_eq!(body.starts_with("RIFF"), want == StatusCode::OK, "{uri}");
             }
         }
     }

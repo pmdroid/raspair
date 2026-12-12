@@ -7,6 +7,7 @@
 //! Management: settings, auto-record (energy gate), music ID (AcoustID),
 //! collection tags, and embedded web UI at `/`.
 
+mod access;
 mod airplay;
 mod capture;
 mod chromecast;
@@ -120,6 +121,7 @@ async fn main() -> Result<()> {
     let settings = SettingsStore::open(&cfg).context("settings")?;
     settings.apply_to(&mut cfg);
     let snap = settings.get();
+    let access = access::Access::open(&cfg.state_dir).context("access")?;
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -163,6 +165,7 @@ async fn main() -> Result<()> {
         airplay: airplay.clone(),
         chromecast: chromecast.clone(),
         settings: settings.clone(),
+        access: access.clone(),
     };
 
     let rt = SessionRuntime {
@@ -175,11 +178,12 @@ async fn main() -> Result<()> {
         settings,
         http_port,
         stream_port: cfg.stream_port,
+        stream_token: access.stream_token().to_string(),
     };
     tokio::spawn(session::run(rt));
 
     // Live capture tap (Android CAPTURE_PORT / ESP capture_tap parity).
-    stream_tap::start_tcp_server(capture, &cfg);
+    stream_tap::start_tcp_server(capture, &cfg, access);
 
     let addr: SocketAddr = cfg
         .http_bind
