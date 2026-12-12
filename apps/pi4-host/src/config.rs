@@ -31,6 +31,12 @@ pub struct Config {
     /// `"buffered"` (type 103, 24-bit PTP, higher quality / longer arm).
     #[serde(default = "default_airplay_mode")]
     pub airplay_mode: String,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub media_bind: Option<String>,
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
     #[serde(default = "default_record_dir")]
@@ -105,6 +111,9 @@ impl Default for Config {
             capture_gain_db: default_capture_gain_db(),
             stream_port: default_stream_port(),
             airplay_mode: default_airplay_mode(),
+            tls_cert: None,
+            tls_key: None,
+            media_bind: None,
             state_dir: default_state_dir(),
             record_dir: default_record_dir(),
             record_min_free_bytes: default_record_min_free(),

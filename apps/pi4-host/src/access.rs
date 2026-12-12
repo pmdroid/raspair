@@ -13,6 +13,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,14 @@ struct Persisted {
     admin: Option<String>,
     #[serde(default)]
     apps: Vec<App>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recovery: bool,
+}
+
+impl Persisted {
+    fn claimed(&self) -> bool {
+        self.admin.is_some() && !self.recovery
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,6 +58,7 @@ pub struct Access {
     pairings: Mutex<HashMap<[u8; 32], Instant>>,
     failures: Mutex<Vec<Instant>>,
     stream_token: String,
+    secure: AtomicBool,
 }
 
 fn random_token() -> String {
@@ -73,15 +83,35 @@ pub fn cert_sha256(pem: &str) -> Option<String> {
     Some(hex(&Sha256::digest(der)))
 }
 
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+fn write_private(path: &Path, data: &[u8], owner: Option<(u32, u32)>) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
     f.write_all(data)?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+    }
     f.sync_all()?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+fn read_state(dir: &Path) -> Result<Persisted> {
+    match std::fs::read(dir.join(ACCESS_FILE)) {
+        Ok(b) => serde_json::from_slice(&b).context("parse access state"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Persisted::default()),
+        Err(e) => Err(e).context("read access state"),
+    }
+}
+
+pub fn recover(dir: &Path, owner: Option<(u32, u32)>) -> Result<String> {
+    let mut state = read_state(dir)?;
+    let credential = random_token();
+    write_private(&dir.join(CREDENTIAL_FILE), credential.as_bytes(), owner)?;
+    state.recovery = true;
+    write_private(&dir.join(ACCESS_FILE), &serde_json::to_vec(&state)?, owner)?;
+    Ok(credential)
 }
 
 impl Access {
@@ -91,17 +121,17 @@ impl Access {
 
     pub fn open_with(dir: &Path, cert: &Path) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let state: Persisted = match std::fs::read(dir.join(ACCESS_FILE)) {
-            Ok(b) => serde_json::from_slice(&b).context("parse access state")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
-            Err(e) => return Err(e).context("read access state"),
-        };
+        let state = read_state(dir)?;
         let credential = dir.join(CREDENTIAL_FILE);
-        if state.admin.is_none() && !credential.exists() {
-            write_private(&credential, random_token().as_bytes())?;
+        if !state.claimed() && !credential.exists() {
+            write_private(&credential, random_token().as_bytes(), None)?;
             tracing::warn!(path = %credential.display(), "device unclaimed; setup credential written");
         }
-        Ok(Arc::new(Self { dir: dir.to_path_buf(), cert: cert.to_path_buf(), state: Mutex::new(state), sessions: Mutex::default(), pairings: Mutex::default(), failures: Mutex::default(), stream_token: random_token() }))
+        Ok(Arc::new(Self { dir: dir.to_path_buf(), cert: cert.to_path_buf(), state: Mutex::new(state), sessions: Mutex::default(), pairings: Mutex::default(), failures: Mutex::default(), stream_token: random_token(), secure: AtomicBool::new(false) }))
+    }
+
+    pub fn set_secure(&self) {
+        self.secure.store(true, Ordering::Relaxed);
     }
 
     pub fn stream_token(&self) -> &str {
@@ -109,12 +139,12 @@ impl Access {
     }
 
     pub fn claimed(&self) -> bool {
-        self.state.lock().admin.is_some()
+        self.state.lock().claimed()
     }
 
     fn claim(&self, credential: &str, passphrase: &str) -> Result<String, StatusCode> {
         let mut state = self.state.lock();
-        if state.admin.is_some() {
+        if state.claimed() {
             return Err(StatusCode::CONFLICT);
         }
         let path = self.dir.join(CREDENTIAL_FILE);
@@ -129,20 +159,21 @@ impl Access {
         getrandom::getrandom(&mut salt).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let salt = SaltString::encode_b64(&salt).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let hash = Argon2::default().hash_password(passphrase.as_bytes(), &salt).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.to_string();
-        let next = Persisted { admin: Some(hash), apps: Vec::new() };
+        let next = Persisted { admin: Some(hash), apps: Vec::new(), recovery: false };
         self.save(&next)?;
         *state = next;
         let _ = std::fs::remove_file(&path);
+        self.sessions.lock().clear();
         Ok(self.new_session())
     }
 
     fn save(&self, state: &Persisted) -> Result<(), StatusCode> {
         let data = serde_json::to_vec(state).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        write_private(&self.dir.join(ACCESS_FILE), &data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        write_private(&self.dir.join(ACCESS_FILE), &data, None).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
 
     fn login(&self, passphrase: &str) -> Result<String, StatusCode> {
-        let admin = self.state.lock().admin.clone().ok_or(StatusCode::CONFLICT)?;
+        let admin = { let s = self.state.lock(); s.admin.clone().filter(|_| s.claimed()) }.ok_or(StatusCode::CONFLICT)?;
         self.throttle()?;
         let hash = PasswordHash::new(&admin).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         Argon2::default().verify_password(passphrase.as_bytes(), &hash).map_err(|_| self.fail())?;
@@ -182,7 +213,7 @@ impl Access {
         let token = random_token();
         let app = App { id: uuid::Uuid::new_v4().to_string(), name: name.to_string(), created: chrono::Utc::now().to_rfc3339(), token_sha256: hex(&digest(&token)) };
         let mut state = self.state.lock();
-        let next = Persisted { admin: state.admin.clone(), apps: state.apps.iter().cloned().chain([app.clone()]).collect() };
+        let next = Persisted { admin: state.admin.clone(), apps: state.apps.iter().cloned().chain([app.clone()]).collect(), recovery: state.recovery };
         self.save(&next)?;
         *state = next;
         Ok((app.id, token))
@@ -193,7 +224,7 @@ impl Access {
         if !state.apps.iter().any(|a| a.id == id) {
             return Err(StatusCode::NOT_FOUND);
         }
-        let next = Persisted { admin: state.admin.clone(), apps: state.apps.iter().filter(|a| a.id != id).cloned().collect() };
+        let next = Persisted { admin: state.admin.clone(), apps: state.apps.iter().filter(|a| a.id != id).cloned().collect(), recovery: state.recovery };
         self.save(&next)?;
         *state = next;
         Ok(())
@@ -201,7 +232,8 @@ impl Access {
 
     fn app_valid(&self, token: &str) -> bool {
         let hash = hex(&digest(token));
-        self.state.lock().apps.iter().any(|a| a.token_sha256 == hash)
+        let state = self.state.lock();
+        state.claimed() && state.apps.iter().any(|a| a.token_sha256 == hash)
     }
 
     fn new_session(&self) -> String {
@@ -272,8 +304,15 @@ pub fn restrict_origins(router: Router) -> Router {
     router.layer(from_fn(origin_guard))
 }
 
-fn with_session(token: String) -> Response {
-    let cookie = format!("{COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}", SESSION_TTL.as_secs());
+impl Access {
+    fn cookie(&self, value: &str, max_age: u64) -> String {
+        let secure = if self.secure.load(Ordering::Relaxed) { "; Secure" } else { "" };
+        format!("{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}")
+    }
+}
+
+fn with_session(access: &Access, token: String) -> Response {
+    let cookie = access.cookie(&token, SESSION_TTL.as_secs());
     ([(header::SET_COOKIE, cookie)], Json(json!({ "claimed": true, "authenticated": true }))).into_response()
 }
 
@@ -303,16 +342,18 @@ async fn status_get(State(access): State<Arc<Access>>, headers: HeaderMap) -> Js
 }
 
 async fn claim_post(State(access): State<Arc<Access>>, Json(body): Json<ClaimBody>) -> Response {
-    match tokio::task::spawn_blocking(move || access.claim(&body.credential, &body.passphrase)).await {
-        Ok(Ok(token)) => with_session(token),
+    let a = access.clone();
+    match tokio::task::spawn_blocking(move || a.claim(&body.credential, &body.passphrase)).await {
+        Ok(Ok(token)) => with_session(&access, token),
         Ok(Err(code)) => code.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
 async fn login_post(State(access): State<Arc<Access>>, Json(body): Json<LoginBody>) -> Response {
-    match tokio::task::spawn_blocking(move || access.login(&body.passphrase)).await {
-        Ok(Ok(token)) => with_session(token),
+    let a = access.clone();
+    match tokio::task::spawn_blocking(move || a.login(&body.passphrase)).await {
+        Ok(Ok(token)) => with_session(&access, token),
         Ok(Err(code)) => code.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -322,7 +363,7 @@ async fn logout_post(State(access): State<Arc<Access>>, headers: HeaderMap) -> R
     if let Some(t) = session_cookie(&headers) {
         access.sessions.lock().remove(&digest(t));
     }
-    ([(header::SET_COOKIE, format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"))], StatusCode::NO_CONTENT).into_response()
+    ([(header::SET_COOKIE, access.cookie("", 0))], StatusCode::NO_CONTENT).into_response()
 }
 
 async fn pairing_post(State(access): State<Arc<Access>>, headers: HeaderMap) -> Response {
@@ -437,6 +478,45 @@ pub mod tests {
         assert_eq!(send(&app, Method::POST, "/api/access/claim", &[], &again).await.0, StatusCode::CONFLICT);
         assert_eq!(send(&app, Method::POST, "/api/access/login", &[], r#"{"passphrase":"attacker pass"}"#).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(send(&app, Method::POST, "/api/access/login", &[], r#"{"passphrase":"correct horse"}"#).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn recover_lets_the_next_claim_replace_the_admin_and_keeps_recordings() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.join("rec")).unwrap();
+        std::fs::write(dir.join("rec/side-a.flac"), "fLaC").unwrap();
+        std::fs::write(dir.join("settings-v1.json"), "{}").unwrap();
+        let (old, cookie) = claimed(&dir).await;
+        let (_, app_token) = old.pair(&old.new_pairing(), "phone").unwrap();
+        assert!(old.app_valid(&app_token));
+        let body = |c: &str, p: &str| json!({ "credential": c, "passphrase": p }).to_string();
+        let old_app = routes(old.clone());
+        assert_eq!(send(&old_app, Method::POST, "/api/access/claim", &[], &body("guess", "new owner pass")).await.0, StatusCode::CONFLICT);
+        let credential = recover(&dir, None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(CREDENTIAL_FILE)).unwrap(), credential);
+        let access = Access::open(&dir).unwrap();
+        assert!(!access.app_valid(&app_token));
+        let app = routes(access.clone());
+        assert_eq!(send(&app, Method::GET, "/api/access", &[("cookie", cookie.as_str())], "").await.2, r#"{"authenticated":false,"claimed":false}"#);
+        assert_eq!(send(&app, Method::POST, "/api/access/login", &[], r#"{"passphrase":"correct horse"}"#).await.0, StatusCode::CONFLICT);
+        assert_eq!(send(&app, Method::POST, "/api/access/claim", &[], &body("guess", "new owner pass")).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, Method::POST, "/api/access/claim", &[], &body(&credential, "new owner pass")).await.0, StatusCode::OK);
+        assert_eq!(send(&app, Method::POST, "/api/access/login", &[], r#"{"passphrase":"correct horse"}"#).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&app, Method::POST, "/api/access/login", &[], r#"{"passphrase":"new owner pass"}"#).await.0, StatusCode::OK);
+        assert_eq!(send(&app, Method::POST, "/api/access/claim", &[], &body(&credential, "third pass")).await.0, StatusCode::CONFLICT);
+        assert!(!dir.join(CREDENTIAL_FILE).exists() && !std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap().contains("recovery"));
+        assert!(access.state.lock().apps.is_empty() && !access.app_valid(&app_token));
+        assert_eq!(std::fs::read_to_string(dir.join("rec/side-a.flac")).unwrap(), "fLaC");
+        assert_eq!(std::fs::read_dir(dir.join("rec")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join("settings-v1.json")).unwrap(), "{}");
+    }
+
+    #[tokio::test]
+    async fn secure_access_marks_session_cookies_secure() {
+        let access = Access::open(&temp_dir()).unwrap();
+        access.set_secure();
+        let (_, headers, _) = send(&routes(access), Method::POST, "/api/access/logout", &[], "").await;
+        assert!(headers[header::SET_COOKIE].to_str().unwrap().ends_with("; Secure"));
     }
 
     #[tokio::test]

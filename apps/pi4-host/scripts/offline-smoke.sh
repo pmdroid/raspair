@@ -3,7 +3,8 @@ set -euo pipefail
 BIN="${1:?usage: offline-smoke.sh BINARY ROOTFS}"
 ROOTFS="$(cd "${2:?usage: offline-smoke.sh BINARY ROOTFS}" && pwd)"
 QEMU="${QEMU_USER:-$(command -v qemu-aarch64 || command -v qemu-aarch64-static)}"
-PORT="${HTTP_PORT:-18080}"
+PORT="${HTTP_PORT:-18443}"
+MEDIA_PORT="${MEDIA_PORT:-18080}"
 
 if [[ "${RASPAIR_SMOKE_NETNS:-}" != 1 ]]; then
   install -D -m 0755 "$BIN" "$ROOTFS/usr/local/bin/vinyl-bridge-pi"
@@ -14,14 +15,18 @@ ip link set lo up
 [[ "$(ip -o link show | grep -cv ' lo:')" == 0 ]] || { echo "error: namespace has non-loopback links" >&2; exit 1; }
 work="$(mktemp -d)"
 mkdir -p "$work/rec"
-printf 'device_name = "Offline smoke"\nhttp_bind = "127.0.0.1:%s"\nrecord_dir = "%s/rec"\nstate_dir = "%s/state"\n' "$PORT" "$work" "$work" >"$work/config.toml"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=127.0.0.1 \
+  -addext subjectAltName=IP:127.0.0.1 -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+printf 'device_name = "Offline smoke"\nhttp_bind = "127.0.0.1:%s"\nmedia_bind = "127.0.0.1:%s"\ntls_cert = "%s/cert.pem"\ntls_key = "%s/key.pem"\nrecord_dir = "%s/rec"\nstate_dir = "%s/state"\n' \
+  "$PORT" "$MEDIA_PORT" "$work" "$work" "$work" "$work" >"$work/config.toml"
 printf '{"music_id_enabled": true, "acoustid_api_key": "offline-smoke"}\n' >"$work/settings.json"
 env -i PATH=/nonexistent HOME="$work" "$QEMU" -L "$ROOTFS" "$BIN" --config "$work/config.toml" --log warn \
   >"$work/daemon.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
-base="http://127.0.0.1:$PORT"
+base="https://127.0.0.1:$PORT"
+curl() { command curl --cacert "$work/cert.pem" "$@"; }
 fail() { echo "FAIL: $*" >&2; tail -50 "$work/daemon.log" >&2; exit 1; }
 for _ in $(seq 1 240); do
   curl -fsS -o /dev/null "$base/api/health" 2>/dev/null && break
@@ -47,6 +52,11 @@ check() {
 }
 
 [[ "$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/status")" == 401 ]] || fail "/api/status answered before claim"
+! curl -sS -o /dev/null "http://127.0.0.1:$PORT/api/health" 2>/dev/null || fail "plain HTTP answered on the HTTPS port"
+! curl -sS -o /dev/null "http://127.0.0.1:8088/capture.wav" 2>/dev/null || fail "raw :8088 capture listener is running"
+[[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$MEDIA_PORT/stream.wav")" == 401 ]] || fail "media listener streamed without a token"
+[[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$MEDIA_PORT/api/status")" == 404 ]] || fail "media listener serves the API"
+echo "ok: HTTPS only; no :8088 listener; plain-HTTP media limited to token-gated live routes"
 [[ -s "$work/state/setup-credential" ]] || fail "no setup credential in state_dir"
 req POST /api/access/claim "{\"credential\":\"$(cat "$work/state/setup-credential")\",\"passphrase\":\"offline smoke\"}"
 echo "ok: unclaimed API refused, then claimed with the setup credential"
