@@ -1,6 +1,7 @@
 //! HTTP control API — route surface matches `apps/p4-bridge/main/webapi.c`
 //! plus Pi management: settings, collection, music ID, embedded web UI.
 
+use crate::access::{self, Access};
 use crate::airplay::AirplayManager;
 use crate::capture::CaptureHandle;
 use crate::chromecast::ChromecastManager;
@@ -21,7 +22,6 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
@@ -36,18 +36,19 @@ pub struct AppState {
     pub airplay: Arc<AirplayManager>,
     pub chromecast: Arc<ChromecastManager>,
     pub settings: Arc<SettingsStore>,
+    pub access: Arc<Access>,
 }
 
+pub const LIVE_ROUTES: [&str; 3] = ["/capture.wav", "/stream", "/stream.wav"];
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        // Management UI (embedded)
-        .route("/", get(root_get))
-        .route("/ui", get(ui_get))
-        .route("/ui/", get(ui_get))
-        // Live capture stream (ESP capture_tap / Chromecast PCM URL parity)
-        .route("/capture.wav", get(stream_get))
-        .route("/stream", get(stream_get))
-        .route("/stream.wav", get(stream_get))
+    let access = state.access.clone();
+    let mut media = Router::new();
+    // Live capture stream (ESP capture_tap / Chromecast PCM URL parity)
+    for path in LIVE_ROUTES {
+        media = media.route(path, get(stream_get));
+    }
+    let api = Router::new()
         // Core API (p4-bridge parity)
         .route("/api/status", get(status_get))
         .route("/api/speakers", get(speakers_get))
@@ -71,12 +72,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/collection", get(collection_get))
         .route("/api/record/identify", post(record_identify_post))
         .route("/api/record/tag", post(record_tag_post))
-        .route("/api", get(api_root_get))
+        .route("/api", get(api_root_get));
+    let app = Router::new()
+        // Management UI (embedded)
+        .route("/", get(root_get))
+        .route("/ui", get(ui_get))
+        .route("/ui/", get(ui_get))
         .route("/licenses", get(licenses_get))
+        .merge(access::protect(media, &access, true))
+        .merge(access::protect(api, &access, false))
         .fallback(get(asset_get))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
         .with_state(state)
+        .merge(access::routes(access));
+    access::restrict_origins(app).layer(TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| {
+        tracing::debug_span!("request", method = %req.method(), path = %req.uri().path())
+    }))
 }
 
 const UI_HTML: &str = include_str!("../static/index.html");
@@ -136,6 +146,11 @@ async fn api_root_get(State(st): State<AppState>) -> Json<Value> {
         "api": "/api/status",
         "ui": "/",
         "endpoints": [
+            "GET /api/health",
+            "GET /api/access",
+            "POST /api/access/claim",
+            "POST /api/access/login",
+            "POST /api/access/logout",
             "GET /api/status",
             "GET /api/speakers",
             "POST /api/select",

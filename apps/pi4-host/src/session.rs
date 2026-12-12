@@ -26,6 +26,7 @@ pub struct SessionRuntime {
     pub http_port: u16,
     /// Dedicated capture-tap port (`/capture.wav`, default 8088).
     pub stream_port: u16,
+    pub stream_token: String,
 }
 
 pub async fn run(rt: SessionRuntime) {
@@ -179,8 +180,9 @@ fn start_sessions(rt: &SessionRuntime, snap: &crate::settings::RuntimeSettings) 
         }
     }
     if !cc.is_empty() {
-        let url = crate::chromecast::build_stream_url(rt.http_port, rt.stream_port);
-        tracing::info!(%url, "chromecast: media URL");
+        let base = crate::chromecast::build_stream_url(rt.http_port, rt.stream_port);
+        tracing::info!(url = %base, "chromecast: media URL");
+        let url = format!("{base}?t={}", rt.stream_token);
         if let Err(e) = rt.chromecast.start(&cc, &url, volume) {
             tracing::error!(error = %e, "chromecast start failed");
             // Fail-soft relative to AirPlay: if only CC was selected, clear streaming.

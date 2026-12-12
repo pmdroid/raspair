@@ -13,6 +13,7 @@ pub const HELPER_UNIT: &str = "/etc/systemd/system/vinyl-bridge-helper.service";
 pub const STATE: &str = "/var/lib/vinyl-bridge";
 pub const REC: &str = "/var/lib/vinyl-bridge/rec";
 pub const CREDENTIAL: &str = "/var/lib/vinyl-bridge/setup-credential";
+pub const ACCESS: &str = "/var/lib/vinyl-bridge/access-v1.json";
 
 const UNIT_TEXT: &str = include_str!("../deploy/systemd/vinyl-bridge.service");
 const HELPER_UNIT_TEXT: &str = include_str!("../deploy/systemd/vinyl-bridge-helper.service");
@@ -68,7 +69,7 @@ pub fn install(sys: &mut dyn System, exe: &[u8]) -> Result<Outcome> {
             sys.mkdir(Path::new(dir), 0o750, Owner::Service)?;
         }
     }
-    if !sys.exists(Path::new(CREDENTIAL)) {
+    if !sys.exists(Path::new(CREDENTIAL)) && !sys.exists(Path::new(ACCESS)) {
         let token = uuid::Uuid::new_v4().simple().to_string();
         sys.write(Path::new(CREDENTIAL), token.as_bytes(), 0o600, Owner::Service)?;
     }
@@ -303,6 +304,20 @@ mod tests {
         expected.remove(Path::new(BIN));
         assert_eq!(sys.files, expected);
         assert!(!sys.commands.iter().any(|c| c.starts_with("useradd") || c.starts_with("openssl")));
+    }
+
+    #[test]
+    fn claimed_repair_does_not_recreate_the_setup_credential() {
+        let mut sys = FakeSystem::default();
+        install(&mut sys, b"exe").unwrap();
+        sys.files.remove(Path::new(CREDENTIAL));
+        sys.put(ACCESS, Some("{\"admin\":\"$argon2id$owner\"}"), 0o600, Owner::Service);
+        let admin = sys.entry(ACCESS).clone();
+        assert_eq!(install(&mut sys, b"exe-v2").unwrap().credential, None);
+        assert!(!sys.exists(Path::new(CREDENTIAL)));
+        assert_eq!(sys.entry(ACCESS), &admin);
+        assert_eq!(Path::new(CREDENTIAL), Path::new(STATE).join(crate::access::CREDENTIAL_FILE));
+        assert_eq!(Path::new(ACCESS), Path::new(STATE).join(crate::access::ACCESS_FILE));
     }
 
     #[test]

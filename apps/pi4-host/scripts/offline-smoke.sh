@@ -24,7 +24,7 @@ trap 'kill "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 base="http://127.0.0.1:$PORT"
 fail() { echo "FAIL: $*" >&2; tail -50 "$work/daemon.log" >&2; exit 1; }
 for _ in $(seq 1 240); do
-  curl -fsS -o /dev/null "$base/api/status" 2>/dev/null && break
+  curl -fsS -o /dev/null "$base/api/health" 2>/dev/null && break
   kill -0 "$pid" 2>/dev/null || fail "daemon exited"
   sleep 0.5
 done
@@ -32,7 +32,7 @@ done
 # request, status and response body (a bare `curl -f` hid which request returned 500).
 req() {
   local method="$1" path="$2" data="${3-}" code
-  local args=(-sS -X "$method" -o "$work/body" -w '%{http_code} %{content_type}')
+  local args=(-sS -X "$method" -o "$work/body" -w '%{http_code} %{content_type}' -b "$work/jar" -c "$work/jar" -H "origin: $base")
   [[ -n "$data" ]] && args+=(-H 'content-type: application/json' -d "$data")
   code="$(curl "${args[@]}" "$base$path")" || fail "$method $path: curl error"
   resp_type="${code#* }"
@@ -46,6 +46,10 @@ check() {
   echo "ok: GET $path ($resp_type)"
 }
 
+[[ "$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/status")" == 401 ]] || fail "/api/status answered before claim"
+[[ -s "$work/state/setup-credential" ]] || fail "no setup credential in state_dir"
+req POST /api/access/claim "{\"credential\":\"$(cat "$work/state/setup-credential")\",\"passphrase\":\"offline smoke\"}"
+echo "ok: unclaimed API refused, then claimed with the setup credential"
 check / text/html
 grep -q 'id="root"' "$work/body" || fail "/ is not the React index"
 mapfile -t assets < <(grep -o '\./assets/[^"]*\.\(js\|css\)' "$work/body" | sort -u)

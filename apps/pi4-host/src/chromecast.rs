@@ -115,7 +115,7 @@ impl ChromecastManager {
 
             match ready_rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(Ok(())) => {
-                    tracing::info!(%name, %ip, port, %stream_url, "chromecast: playing");
+                    tracing::info!(%name, %ip, port, "chromecast: playing");
                     handles.push(SessionHandle {
                         name,
                         ip,

@@ -2,7 +2,7 @@
 # QEMU / aarch64 smoke tests for vinyl-bridge-pi.
 #
 # Levels:
-#   binary  — run aarch64 ELF (Docker linux/arm64 preferred) + curl /api/status
+#   binary  — run aarch64 ELF (Docker linux/arm64 preferred) + curl /api/health
 #   virt    — boot Debian arm64 cloud on -M virt, install binary via 9p, enable
 #             systemd, curl host-forwarded HTTP. Proves boot+systemd on aarch64.
 #   image   — boot dist/vinyl-bridge-pi4.img with -M raspi4b if available, else
@@ -91,7 +91,7 @@ smoke_binary() {
 
   local i ok=0
   for i in $(seq 1 60); do
-    if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/status" 2>/dev/null \
+    if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/health" 2>/dev/null \
       | tee "${WORK}/status-binary.json" | grep -qE 'version|Vinyl|raspberry|macos|linux'; then
       ok=1
       break
@@ -104,9 +104,9 @@ smoke_binary() {
     docker exec "$name" /usr/local/bin/vinyl-bridge-pi --version 2>&1 || true
     cleanup_bin
     trap - EXIT
-    die "binary smoke: HTTP /api/status failed"
+    die "binary smoke: HTTP /api/health failed"
   fi
-  log "PASS binary — /api/status"
+  log "PASS binary — /api/health"
   cat "${WORK}/status-binary.json"; echo
   cleanup_bin
   trap - EXIT
@@ -221,7 +221,7 @@ runcmd:
     systemctl daemon-reload
     systemctl enable --now vinyl-bridge.service
     sleep 2
-    curl -fsS http://127.0.0.1/api/status || true
+    curl -fsS http://127.0.0.1/api/health || true
 EOF
 
   # Prefer FAT NoCloud seed (reliable on aarch64 virt).
@@ -298,9 +298,9 @@ EOF
       tail -120 "$serial_log" || true
       die "virt QEMU exited early"
     fi
-    if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/status" 2>/dev/null \
+    if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/health" 2>/dev/null \
       | tee "${WORK}/status-virt.json" | grep -qE 'version|Vinyl|raspberry|linux'; then
-      log "PASS virt — /api/status (boot + systemd + binary)"
+      log "PASS virt — /api/health (boot + systemd + binary)"
       (python3 -m json.tool "${WORK}/status-virt.json" 2>/dev/null || cat "${WORK}/status-virt.json")
       echo
       cleanup
@@ -375,9 +375,9 @@ smoke_image() {
       tail -120 "$serial_log" || true
       die "image QEMU exited early"
     fi
-    if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/status" 2>/dev/null \
+    if curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/health" 2>/dev/null \
       | tee "${WORK}/status-image.json" | grep -qE 'version|Vinyl|raspberry'; then
-      log "PASS image (raspi4b) — /api/status"
+      log "PASS image (raspi4b) — /api/health"
       cat "${WORK}/status-image.json"; echo
       cleanup
       trap - EXIT
