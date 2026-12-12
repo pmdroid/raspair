@@ -10,7 +10,7 @@ use crate::control::{ControlState, SpeakerTarget};
 use crate::mdns_svc::MdnsHub;
 use crate::music_id;
 use crate::record::Recorder;
-use crate::settings::{SettingsPatch, SettingsStore};
+use crate::settings::{SettingsError, SettingsStore};
 use crate::stats::Stats;
 use crate::stream_tap;
 use axum::extract::{Query, State};
@@ -259,22 +259,32 @@ async fn ota_get() -> Json<Value> {
 }
 
 async fn settings_get(State(st): State<AppState>) -> Json<Value> {
-    Json(serde_json::to_value(st.settings.get()).unwrap_or(json!({})))
+    Json(st.settings.view())
 }
 
-async fn settings_put(State(st): State<AppState>, Json(body): Json<SettingsPatch>) -> Response {
-    match st.settings.patch(body) {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsPut {
+    revision: u64,
+    settings: Value,
+}
+
+async fn settings_put(State(st): State<AppState>, Json(body): Json<SettingsPut>) -> Response {
+    match st.settings.patch(Some(body.revision), &body.settings) {
         Ok(s) => {
             // Keep control volume in sync when settings change it.
             st.control.set_volume_db(s.volume_db);
             st.airplay.set_volume(s.volume_db);
-            (StatusCode::OK, Json(serde_json::to_value(s).unwrap())).into_response()
+            (StatusCode::OK, Json(st.settings.view())).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            let code = match e {
+                SettingsError::UnknownField(_) | SettingsError::Invalid(_) => StatusCode::BAD_REQUEST,
+                SettingsError::Conflict { .. } => StatusCode::CONFLICT,
+                SettingsError::Save(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (code, Json(json!({ "error": e.to_string() }))).into_response()
+        }
     }
 }
 
@@ -579,10 +589,7 @@ async fn volume_post(State(st): State<AppState>, Json(body): Json<VolumeBody>) -
     st.control.set_volume_db(body.db);
     st.airplay.set_volume(st.control.volume_db());
     // Keep settings volume aligned
-    let _ = st.settings.patch(SettingsPatch {
-        volume_db: Some(st.control.volume_db()),
-        ..Default::default()
-    });
+    let _ = st.settings.patch(None, &json!({ "streaming": { "volume_db": st.control.volume_db() } }));
     Json(status_json(&st))
 }
 

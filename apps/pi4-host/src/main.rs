@@ -117,7 +117,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    let settings = SettingsStore::new(&cfg);
+    let settings = SettingsStore::open(&cfg).context("settings")?;
+    settings.apply_to(&mut cfg);
     let snap = settings.get();
 
     tracing::info!(
