@@ -1,0 +1,20 @@
+specVersion: "0.1"
+description: The Rust workspace tests and the web app's lint, format check and build pass before a pull request. GitHub CI runs the same checks plus the ALSA build, the browser tests and the secret scan before a merge.
+retry:
+  maxFailedAttemptsPerItem: 3
+  scope: task
+items:
+  - id: rust-test
+    kind: command
+    gate: beforePR
+    exec: ["cargo", "test", "--locked", "--workspace", "--all-targets"]
+    timeoutSeconds: 1800
+    paths: ["apps/pi4-host/**", "apps/airplay-rs/**", "crates/**", "Cargo.toml", "Cargo.lock", "mise.toml"]
+    ci: "Rust"
+  - id: web-check
+    kind: command
+    gate: beforePR
+    exec: ["bash", "-c", "cd apps/web && bun install --frozen-lockfile && bun run check"]
+    timeoutSeconds: 900
+    paths: ["apps/web/**", "mise.toml"]
+    ci: "Web"
