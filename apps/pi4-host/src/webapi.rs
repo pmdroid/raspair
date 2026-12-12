@@ -280,6 +280,7 @@ async fn settings_put(State(st): State<AppState>, Json(body): Json<SettingsPut>)
         Err(e) => {
             let code = match e {
                 SettingsError::UnknownField(_) | SettingsError::Invalid(_) => StatusCode::BAD_REQUEST,
+                SettingsError::Unsupported(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 SettingsError::Conflict { .. } => StatusCode::CONFLICT,
                 SettingsError::Save(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };

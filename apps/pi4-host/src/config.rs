@@ -79,7 +79,7 @@ pub struct Config {
     pub targets: Vec<TargetConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TargetConfig {
     pub name: String,
     pub ip: String,
