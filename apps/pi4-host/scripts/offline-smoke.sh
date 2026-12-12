@@ -14,7 +14,7 @@ ip link set lo up
 [[ "$(ip -o link show | grep -cv ' lo:')" == 0 ]] || { echo "error: namespace has non-loopback links" >&2; exit 1; }
 work="$(mktemp -d)"
 mkdir -p "$work/rec"
-printf 'device_name = "Offline smoke"\nhttp_bind = "127.0.0.1:%s"\nrecord_dir = "%s/rec"\n' "$PORT" "$work" >"$work/config.toml"
+printf 'device_name = "Offline smoke"\nhttp_bind = "127.0.0.1:%s"\nrecord_dir = "%s/rec"\nstate_dir = "%s/state"\n' "$PORT" "$work" "$work" >"$work/config.toml"
 printf '{"music_id_enabled": true, "acoustid_api_key": "offline-smoke"}\n' >"$work/settings.json"
 env -i PATH=/nonexistent HOME="$work" "$QEMU" -L "$ROOTFS" "$BIN" --config "$work/config.toml" --log warn \
   >"$work/daemon.log" 2>&1 &
@@ -66,6 +66,10 @@ done
 check /licenses text/plain
 check /ui text/html
 check /api/status application/json
+check /api/settings application/json
+grep -q '"music_id_enabled":true' "$work/body" && ! grep -q offline-smoke "$work/body" || fail "settings import: $(cat "$work/body")"
+[[ -s "$work/state/settings-v1.json" && -s "$work/settings.json" ]] || fail "settings not imported to state_dir"
+echo "ok: legacy settings imported without exposing the key"
 
 req POST /api/record/start '{}'
 sleep 2

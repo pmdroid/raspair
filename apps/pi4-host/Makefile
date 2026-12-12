@@ -50,9 +50,10 @@ test-macos: build-macos-debug
 		done; \
 		curl -fsS "http://$(HTTP_BIND)/api/status" | head -c 400; echo; \
 		curl -fsS "http://$(HTTP_BIND)/api/settings" | head -c 300; echo; \
+		rev=$$(curl -fsS "http://$(HTTP_BIND)/api/settings" | grep -o '"revision":[0-9]*' | cut -d: -f2); \
 		curl -fsS -X PUT "http://$(HTTP_BIND)/api/settings" \
 			-H 'content-type: application/json' \
-			-d '{"auto_record":false}' | head -c 200; echo; \
+			-d '{"revision":'"$$rev"',"settings":{"recording":{"auto_record":false}}}' | head -c 200; echo; \
 		curl -fsS -X POST "http://$(HTTP_BIND)/api/record/start" \
 			-H 'content-type: application/json' -d '{}' | head -c 200; echo; \
 		curl -fsS -X POST "http://$(HTTP_BIND)/api/record/stop" | head -c 200; echo; \

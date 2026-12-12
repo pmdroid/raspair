@@ -18,7 +18,7 @@ Recordings live under **`record_dir`**:
 |---|---|
 | macOS default | `./rec` |
 | Pi / Buildroot | `/var/lib/vinyl-bridge/rec` |
-| Config / settings | `GET /api/settings` → `record_dir` |
+| Config / settings | `GET /api/settings` → `effective.storage.record_dir` |
 
 Runtime settings persist next to the record dir as `settings.json`
 (e.g. `/var/lib/vinyl-bridge/settings.json`).
@@ -35,7 +35,7 @@ curl -sS "$BASE/api/status" | jq '{name,streaming,record,settings,parity}'
 curl -sS "$BASE/api/settings" | jq .
 curl -sS -X PUT "$BASE/api/settings" \
   -H 'content-type: application/json' \
-  -d '{"auto_record":true,"music_id_enabled":false,"volume_db":-28}' | jq .
+  -d '{"revision":1,"settings":{"recording":{"auto_record":true},"streaming":{"volume_db":-28}}}' | jq .
 
 # Speakers / stream connections
 curl -sS "$BASE/api/speakers" | jq .
