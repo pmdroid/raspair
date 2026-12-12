@@ -31,6 +31,8 @@ pub struct Config {
     /// `"buffered"` (type 103, 24-bit PTP, higher quality / longer arm).
     #[serde(default = "default_airplay_mode")]
     pub airplay_mode: String,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
     #[serde(default = "default_record_dir")]
     pub record_dir: PathBuf,
     #[serde(default = "default_record_min_free")]
@@ -103,6 +105,7 @@ impl Default for Config {
             capture_gain_db: default_capture_gain_db(),
             stream_port: default_stream_port(),
             airplay_mode: default_airplay_mode(),
+            state_dir: default_state_dir(),
             record_dir: default_record_dir(),
             record_min_free_bytes: default_record_min_free(),
             audio_start_threshold_db: default_start_threshold(),
@@ -180,6 +183,13 @@ fn default_stream_port() -> u16 {
 fn default_airplay_mode() -> String {
     // Faster session start than buffered/PTP (user preference for vinyl).
     "realtime".into()
+}
+fn default_state_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from("/var/lib/vinyl-bridge")
+    }
 }
 fn default_record_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
