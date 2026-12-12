@@ -18,7 +18,17 @@ test("claim completes setup and resumes after reload", async ({ page }) => {
   await page.reload();
   await expect(page.getByRole("heading", heading("Levels"))).toBeVisible();
   await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByText("No speakers found on this network.")).toBeVisible();
+  await expect(page.getByText("Recording only, no speakers")).toBeVisible();
+  await page.getByRole("button", { name: "Apply and continue" }).click();
+  await expect(page.getByText("30.0 GB free")).toBeVisible();
+  await page.getByRole("button", { name: "Apply and continue" }).click();
   await expect(page.locator(".setup-summary")).toContainText("hw:0 · 48000 Hz · 24 bit");
+  await expect(page.locator(".setup-summary")).toContainText("SpeakersRecording only");
+  expect(api.bodies.slice(-2)).toEqual([
+    { revision: 2, settings: { streaming: { targets: [] } } },
+    { revision: 3, settings: { storage: { record_dir: "/srv/records" } } },
+  ]);
   await expect(page.locator(".restart-note")).toContainText("input.sample_rate (capture_restart)");
   await page.getByRole("button", { name: "Finish setup" }).click();
   await page.reload();
@@ -74,4 +84,41 @@ test("a claimed device asks for the passphrase without the setup code", async ({
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("heading", { name: "Your record collection" })).toBeVisible();
   expect(api.bodies).toEqual([{ passphrase: "correct horse" }]);
+});
+
+test("selected speakers are sent as targets after a revision conflict", async ({ page }) => {
+  const den = { name: "Den", ip: "192.0.2.1", device_id: "AA", port: 7000, type: "airplay" };
+  const api = await fakeApi(page, { claimed: true, authenticated: true });
+  api.speakers = [
+    { ...den, model: "HomePod" },
+    { ...den, name: "Kitchen", ip: "192.0.2.2" },
+  ];
+  await page.addInitScript(() => localStorage.setItem("raspair-setup", "3"));
+  await page.goto("/");
+  await expect(page.getByRole("heading", heading("Speakers"))).toBeFocused();
+  await page.getByLabel("Play in Den").check();
+  api.revision = 7;
+  await page.getByRole("button", { name: "Apply and continue" }).click();
+  await expect(page.getByRole("alert")).toContainText("settings changed");
+  await expect(page.getByLabel("Play in Den")).toBeChecked();
+  await page.getByRole("button", { name: "Apply and continue" }).click();
+  await expect(page.getByRole("heading", heading("Storage"))).toBeVisible();
+  expect(api.bodies.at(-1)).toEqual({ revision: 7, settings: { streaming: { targets: [den] } } });
+  await page.getByRole("button", { name: "Apply and continue" }).click();
+  await expect(page.locator(".setup-summary")).toContainText("SpeakersDen");
+});
+
+test("failed storage apply keeps the folder on a phone", async ({ page }, info) => {
+  test.skip(info.project.name !== "mobile");
+  const api = await fakeApi(page, { claimed: true, authenticated: true });
+  api.mounted = false;
+  await page.addInitScript(() => localStorage.setItem("raspair-setup", "4"));
+  await page.goto("/");
+  await expect(page.getByText("Storage is not mounted")).toBeVisible();
+  await page.getByLabel("Recording folder").fill("/media/usb/records");
+  api.fail = "PUT /api/settings";
+  await page.getByRole("button", { name: "Apply and continue" }).click();
+  await expect(page.getByRole("alert")).toContainText("could not be reached");
+  await expect(page.getByLabel("Recording folder")).toHaveValue("/media/usb/records");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

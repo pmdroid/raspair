@@ -346,6 +346,9 @@ input::placeholder {
 .setup-summary {
   margin: 0;
 }
+.setup-fields .speaker-options {
+  display: grid;
+}
 .setup-summary > div {
   display: flex;
   gap: 20px;

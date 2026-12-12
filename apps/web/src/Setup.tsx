@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowLeft, ArrowRight, Check, Cpu, KeyRound, Waves } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Cpu,
+  HardDrive,
+  KeyRound,
+  Speaker,
+  Waves,
+} from "lucide-react";
 import { Field } from "./components";
 
 export type Access = { claimed: boolean; authenticated: boolean };
@@ -15,11 +24,22 @@ type View = {
 type Status = {
   rms_dbfs: number;
   parity: { capture: string };
+  record?: { mounted: boolean; free_mb: number };
 };
-type Draft = { device: string; rate: string; bits: string };
+type Draft = { device: string; rate: string; bits: string; folder: string };
+type Target = { name: string; ip: string; device_id: string; port: number; type: string };
 
-const steps = ["Claim device", "Input", "Levels", "Finish"];
-const icons = [KeyRound, Cpu, Waves, Check];
+const steps = ["Claim device", "Input", "Levels", "Speakers", "Storage", "Finish"];
+const icons = [KeyRound, Cpu, Waves, Speaker, HardDrive, Check];
+const same = (a: Target) => (b: Target) => a.ip === b.ip && a.port === b.port;
+const target = ({ name, ip, device_id, port, type }: Target) => ({
+  name,
+  ip,
+  device_id,
+  port,
+  type,
+});
+const names = (targets: Target[]) => targets.map((t) => t.name).join(", ") || "Recording only";
 const progressKey = "raspair-setup";
 const offline = "RaspAir could not be reached. Check the connection and try again.";
 const accessErrors: Record<number, string> = {
@@ -84,6 +104,8 @@ export default function Setup({
   const [view, setView] = useState<View | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
+  const [found, setFound] = useState<Target[] | null>(null);
+  const [chosen, setChosen] = useState<Target[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -95,13 +117,15 @@ export default function Setup({
     request<View>("/api/settings")
       .then((next) => {
         setView(next);
-        const { input } = next.requested;
+        const { input, storage, streaming } = next.requested;
+        setChosen((current) => current ?? ((streaming?.targets as Target[]) ?? []).map(target));
         setDraft(
           (current) =>
             current ?? {
               device: String(input.capture_device),
               rate: String(input.sample_rate),
               bits: String(input.bits),
+              folder: String(storage.record_dir),
             },
         );
       })
@@ -118,6 +142,13 @@ export default function Setup({
     void poll();
     const timer = window.setInterval(poll, 1000);
     return () => window.clearInterval(timer);
+  }, [step]);
+
+  useEffect(() => {
+    if (step !== 3) return;
+    request<{ speakers: Target[] }>("/api/speakers")
+      .then((r) => setFound(r.speakers.map(target)))
+      .catch(() => setFound([]));
   }, [step]);
 
   function go(next: number) {
@@ -170,7 +201,9 @@ export default function Setup({
       void apply({
         input: { capture_device: draft.device, sample_rate: +draft.rate, bits: +draft.bits },
       });
-    else if (step === 3) {
+    else if (step === 3) void apply({ streaming: { targets: chosen ?? [] } });
+    else if (step === 4) void apply({ storage: { record_dir: draft.folder.trim() } });
+    else if (step === 5) {
       remember("done");
       finish();
     } else go(step + 1);
@@ -178,6 +211,11 @@ export default function Setup({
 
   const Icon = icons[step];
   const effective = view?.effective;
+  const picked = chosen ?? [];
+  const listed = [...picked.filter((t) => !found?.some(same(t))), ...(found ?? [])];
+  const record = status?.record;
+  const toggle = (t: Target) =>
+    setChosen(picked.some(same(t)) ? picked.filter((c) => !same(t)(c)) : [...picked, t]);
   const health = (
     <output className="connection-note">
       {working
@@ -291,7 +329,56 @@ export default function Setup({
                 {health}
               </>
             )}
-            {step === 3 && effective && (
+            {step === 3 && (
+              <>
+                {found === null && <p>Looking for speakers…</p>}
+                {found?.length === 0 && <p>No speakers found on this network.</p>}
+                <div className="speaker-options">
+                  {listed.map((t) => (
+                    <label
+                      key={`${t.ip}:${t.port}`}
+                      className={`speaker-option ${picked.some(same(t)) ? "selected" : ""}`}
+                    >
+                      <span>
+                        <strong>{t.name}</strong>
+                        <small>
+                          {t.type === "chromecast" ? "Chromecast" : "AirPlay"} · {t.ip}
+                        </small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        aria-label={`Play in ${t.name}`}
+                        checked={picked.some(same(t))}
+                        onChange={() => toggle(t)}
+                      />
+                    </label>
+                  ))}
+                </div>
+                <p className="connection-note">
+                  {picked.length ? `Playing in ${names(picked)}` : "Recording only, no speakers"}
+                </p>
+              </>
+            )}
+            {draft && step === 4 && (
+              <>
+                <label className="field">
+                  <span>Recording folder</span>
+                  <input
+                    value={draft.folder}
+                    required
+                    onChange={(e) => setDraft({ ...draft, folder: e.target.value })}
+                  />
+                </label>
+                <p className="connection-note">
+                  {!record
+                    ? "Checking storage…"
+                    : record.mounted
+                      ? `${(record.free_mb / 1024).toFixed(1)} GB free`
+                      : "Storage is not mounted. Connect the drive or choose another folder."}
+                </p>
+              </>
+            )}
+            {step === 5 && effective && (
               <>
                 <dl className="setup-summary">
                   <div>
@@ -302,8 +389,12 @@ export default function Setup({
                     </dd>
                   </div>
                   <div>
+                    <dt>Speakers</dt>
+                    <dd>{names((view.requested.streaming?.targets as Target[]) ?? [])}</dd>
+                  </div>
+                  <div>
                     <dt>Recording folder</dt>
-                    <dd>{String(effective.storage.record_dir)}</dd>
+                    <dd>{String(view.requested.storage.record_dir)}</dd>
                   </div>
                 </dl>
                 {view.pending.length > 0 && (
@@ -329,10 +420,12 @@ export default function Setup({
             </button>
             <button
               className="primary"
-              disabled={busy || !draft || (step > 1 && !working)}
+              disabled={
+                busy || !draft || (step > 1 && !working) || (step === 4 && !draft.folder.trim())
+              }
               onClick={next}
             >
-              {step === 3 ? "Finish setup" : step === 2 ? "Continue" : "Apply and continue"}
+              {step === 5 ? "Finish setup" : step === 2 ? "Continue" : "Apply and continue"}
               <ArrowRight size={16} />
             </button>
           </div>
