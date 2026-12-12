@@ -1,0 +1,7 @@
+version: 1
+vm:
+  packages:
+    - build-essential
+    - pkg-config
+    - libasound2-dev
+    - libssl-dev
