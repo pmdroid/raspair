@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Path as UrlPath, Request, State};
+use axum::http::{header, uri::Authority, HeaderMap, StatusCode};
 use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -20,28 +20,57 @@ pub const ACCESS_FILE: &str = "access-v1.json";
 pub const CREDENTIAL_FILE: &str = "setup-credential";
 const COOKIE: &str = "raspair_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+const PAIRING_TTL: Duration = Duration::from_secs(120);
+const FAIL_LIMIT: usize = 10;
+const FAIL_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Persisted {
     admin: Option<String>,
+    #[serde(default)]
+    apps: Vec<App>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct App {
+    id: String,
+    name: String,
+    created: String,
+    token_sha256: String,
 }
 
 pub struct Access {
     dir: PathBuf,
+    cert: PathBuf,
     state: Mutex<Persisted>,
     sessions: Mutex<HashMap<[u8; 32], Instant>>,
+    pairings: Mutex<HashMap<[u8; 32], Instant>>,
+    failures: Mutex<Vec<Instant>>,
     stream_token: String,
 }
 
 fn random_token() -> String {
     let mut buf = [0u8; 32];
     getrandom::getrandom(&mut buf).expect("OS random source");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    hex(&buf)
 }
 
 fn digest(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn cert_sha256(pem: &str) -> Option<String> {
+    use base64::Engine;
+    let body = pem.split("-----BEGIN CERTIFICATE-----").nth(1)?.split("-----END CERTIFICATE-----").next()?;
+    let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    Some(hex(&Sha256::digest(der)))
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -57,6 +86,10 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 
 impl Access {
     pub fn open(dir: &Path) -> Result<Arc<Self>> {
+        Self::open_with(dir, Path::new(crate::install::CERT))
+    }
+
+    pub fn open_with(dir: &Path, cert: &Path) -> Result<Arc<Self>> {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let state: Persisted = match std::fs::read(dir.join(ACCESS_FILE)) {
             Ok(b) => serde_json::from_slice(&b).context("parse access state")?,
@@ -68,7 +101,7 @@ impl Access {
             write_private(&credential, random_token().as_bytes())?;
             tracing::warn!(path = %credential.display(), "device unclaimed; setup credential written");
         }
-        Ok(Arc::new(Self { dir: dir.to_path_buf(), state: Mutex::new(state), sessions: Mutex::default(), stream_token: random_token() }))
+        Ok(Arc::new(Self { dir: dir.to_path_buf(), cert: cert.to_path_buf(), state: Mutex::new(state), sessions: Mutex::default(), pairings: Mutex::default(), failures: Mutex::default(), stream_token: random_token() }))
     }
 
     pub fn stream_token(&self) -> &str {
@@ -96,19 +129,79 @@ impl Access {
         getrandom::getrandom(&mut salt).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let salt = SaltString::encode_b64(&salt).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let hash = Argon2::default().hash_password(passphrase.as_bytes(), &salt).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.to_string();
-        let next = Persisted { admin: Some(hash) };
-        let data = serde_json::to_vec(&next).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        write_private(&self.dir.join(ACCESS_FILE), &data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let next = Persisted { admin: Some(hash), apps: Vec::new() };
+        self.save(&next)?;
         *state = next;
         let _ = std::fs::remove_file(&path);
         Ok(self.new_session())
     }
 
+    fn save(&self, state: &Persisted) -> Result<(), StatusCode> {
+        let data = serde_json::to_vec(state).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        write_private(&self.dir.join(ACCESS_FILE), &data).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
     fn login(&self, passphrase: &str) -> Result<String, StatusCode> {
         let admin = self.state.lock().admin.clone().ok_or(StatusCode::CONFLICT)?;
+        self.throttle()?;
         let hash = PasswordHash::new(&admin).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        Argon2::default().verify_password(passphrase.as_bytes(), &hash).map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Argon2::default().verify_password(passphrase.as_bytes(), &hash).map_err(|_| self.fail())?;
         Ok(self.new_session())
+    }
+
+    fn throttle(&self) -> Result<(), StatusCode> {
+        let now = Instant::now();
+        let mut failures = self.failures.lock();
+        failures.retain(|t| now.duration_since(*t) < FAIL_WINDOW);
+        if failures.len() >= FAIL_LIMIT { Err(StatusCode::TOO_MANY_REQUESTS) } else { Ok(()) }
+    }
+
+    fn fail(&self) -> StatusCode {
+        self.failures.lock().push(Instant::now());
+        StatusCode::UNAUTHORIZED
+    }
+
+    fn new_pairing(&self) -> String {
+        let code = random_token();
+        let now = Instant::now();
+        let mut pairings = self.pairings.lock();
+        pairings.retain(|_, exp| *exp > now);
+        pairings.insert(digest(&code), now + PAIRING_TTL);
+        code
+    }
+
+    fn pair(&self, code: &str, name: &str) -> Result<(String, String), StatusCode> {
+        self.throttle()?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !self.pairings.lock().remove(&digest(code)).is_some_and(|exp| exp > Instant::now()) {
+            return Err(self.fail());
+        }
+        let token = random_token();
+        let app = App { id: uuid::Uuid::new_v4().to_string(), name: name.to_string(), created: chrono::Utc::now().to_rfc3339(), token_sha256: hex(&digest(&token)) };
+        let mut state = self.state.lock();
+        let next = Persisted { admin: state.admin.clone(), apps: state.apps.iter().cloned().chain([app.clone()]).collect() };
+        self.save(&next)?;
+        *state = next;
+        Ok((app.id, token))
+    }
+
+    fn revoke(&self, id: &str) -> Result<(), StatusCode> {
+        let mut state = self.state.lock();
+        if !state.apps.iter().any(|a| a.id == id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let next = Persisted { admin: state.admin.clone(), apps: state.apps.iter().filter(|a| a.id != id).cloned().collect() };
+        self.save(&next)?;
+        *state = next;
+        Ok(())
+    }
+
+    fn app_valid(&self, token: &str) -> bool {
+        let hash = hex(&digest(token));
+        self.state.lock().apps.iter().any(|a| a.token_sha256 == hash)
     }
 
     fn new_session(&self) -> String {
@@ -129,6 +222,10 @@ fn session_cookie(headers: &HeaderMap) -> Option<&str> {
     headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
 }
 
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
+}
+
 fn same_origin(headers: &HeaderMap) -> Option<bool> {
     let origin = headers.get(header::ORIGIN)?.to_str().ok().and_then(|o| o.split_once("://")).map(|(_, o)| o);
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
@@ -145,10 +242,11 @@ impl Access {
     }
 }
 
-async fn guard(State((access, media)): State<(Arc<Access>, bool)>, req: Request, next: Next) -> Response {
+async fn guard(State((access, media, apps)): State<(Arc<Access>, bool, bool)>, req: Request, next: Next) -> Response {
     let code = match session_cookie(req.headers()) {
         Some(t) if access.session_valid(t) && (req.method().is_safe() || same_origin(req.headers()) == Some(true)) => StatusCode::OK,
         Some(t) if access.session_valid(t) => StatusCode::FORBIDDEN,
+        _ if apps && bearer(req.headers()).is_some_and(|t| access.app_valid(t)) => StatusCode::OK,
         _ if media && access.stream_token_ok(query_token(req.uri().query())) => StatusCode::OK,
         _ => StatusCode::UNAUTHORIZED,
     };
@@ -167,7 +265,7 @@ async fn origin_guard(req: Request, next: Next) -> Response {
 }
 
 pub fn protect<S: Clone + Send + Sync + 'static>(router: Router<S>, access: &Arc<Access>, media: bool) -> Router<S> {
-    router.route_layer(from_fn_with_state((access.clone(), media), guard))
+    router.route_layer(from_fn_with_state((access.clone(), media, true), guard))
 }
 
 pub fn restrict_origins(router: Router) -> Router {
@@ -184,6 +282,13 @@ fn with_session(token: String) -> Response {
 struct ClaimBody {
     credential: String,
     passphrase: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairBody {
+    code: String,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -220,13 +325,48 @@ async fn logout_post(State(access): State<Arc<Access>>, headers: HeaderMap) -> R
     ([(header::SET_COOKIE, format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"))], StatusCode::NO_CONTENT).into_response()
 }
 
+async fn pairing_post(State(access): State<Arc<Access>>, headers: HeaderMap) -> Response {
+    let authority = headers.get(header::HOST).and_then(|h| h.to_str().ok()?.parse::<Authority>().ok());
+    let Some(authority) = authority else { return StatusCode::BAD_REQUEST.into_response() };
+    let fingerprint = std::fs::read_to_string(&access.cert).ok().and_then(|pem| cert_sha256(&pem));
+    if fingerprint.is_none() {
+        tracing::warn!(path = %access.cert.display(), "pairing QR has no certificate fingerprint");
+    }
+    let code = access.new_pairing();
+    let qr = json!({ "host": authority.host(), "port": authority.port_u16().unwrap_or(80), "code": code, "cert_sha256": fingerprint });
+    Json(json!({ "code": code, "expires_in": PAIRING_TTL.as_secs(), "qr": qr })).into_response()
+}
+
+async fn pair_post(State(access): State<Arc<Access>>, Json(body): Json<PairBody>) -> Response {
+    match access.pair(&body.code, &body.name) {
+        Ok((id, token)) => Json(json!({ "id": id, "token": token })).into_response(),
+        Err(code) => code.into_response(),
+    }
+}
+
+async fn apps_get(State(access): State<Arc<Access>>) -> Json<serde_json::Value> {
+    let apps: Vec<_> = access.state.lock().apps.iter().map(|a| json!({ "id": a.id, "name": a.name, "created": a.created })).collect();
+    Json(json!({ "apps": apps }))
+}
+
+async fn app_delete(State(access): State<Arc<Access>>, UrlPath(id): UrlPath<String>) -> StatusCode {
+    access.revoke(&id).map_or_else(|code| code, |_| StatusCode::NO_CONTENT)
+}
+
 pub fn routes(access: Arc<Access>) -> Router {
+    let manage = Router::new()
+        .route("/api/access/pairing", post(pairing_post))
+        .route("/api/access/apps", get(apps_get))
+        .route("/api/access/apps/{id}", delete(app_delete))
+        .route_layer(from_fn_with_state((access.clone(), false, false), guard));
     Router::new()
+        .route("/api/access/pair", post(pair_post))
         .route("/api/health", get(|| async { Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })) }))
         .route("/api/access", get(status_get))
         .route("/api/access/claim", post(claim_post))
         .route("/api/access/login", post(login_post))
         .route("/api/access/logout", post(logout_post))
+        .merge(manage)
         .with_state(access)
 }
 
@@ -357,5 +497,94 @@ pub mod tests {
         assert_eq!(send(&app, Method::GET, "/api/record/download?file=x", &no_origin, "").await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(send(&app, Method::GET, "/api/health", &[], "").await.0, StatusCode::OK);
+    }
+
+    async fn paired(app: &Router, cookie: &str) -> (serde_json::Value, String) {
+        let same = [("cookie", cookie), ("origin", "http://raspair.local:8080")];
+        let (code, _, body) = send(app, Method::POST, "/api/access/pairing", &same, "").await;
+        assert_eq!(code, StatusCode::OK);
+        let pairing: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let body = json!({ "code": pairing["code"], "name": "Pixel" }).to_string();
+        let (code, _, res) = send(app, Method::POST, "/api/access/pair", &[], &body).await;
+        assert_eq!(code, StatusCode::OK);
+        let token = serde_json::from_str::<serde_json::Value>(&res).unwrap()["token"].as_str().unwrap().to_string();
+        (pairing, token)
+    }
+
+    #[tokio::test]
+    async fn pairing_code_is_single_use_expires_and_carries_the_cert_fingerprint() {
+        use base64::Engine;
+        let dir = temp_dir();
+        let der: Vec<u8> = (0u8..=255).cycle().take(700).collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        std::fs::write(dir.join("cert.pem"), format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"))).unwrap();
+        claimed(&dir).await;
+        let access = Access::open_with(&dir, &dir.join("cert.pem")).unwrap();
+        let cookie = format!("{COOKIE}={}", access.new_session());
+        let app = fake_api(&access, Arc::new(AtomicUsize::new(0)));
+        let (pairing, token) = paired(&app, &cookie).await;
+        assert_eq!(pairing["qr"], json!({ "host": "raspair.local", "port": 8080, "code": pairing["code"], "cert_sha256": hex(&Sha256::digest(&der)) }));
+        assert_eq!(pairing["expires_in"], 120);
+        let reuse = json!({ "code": pairing["code"], "name": "Other" }).to_string();
+        assert_eq!(send(&app, Method::POST, "/api/access/pair", &[], &reuse).await.0, StatusCode::UNAUTHORIZED);
+        let same = [("cookie", cookie.as_str()), ("origin", "http://raspair.local:8080")];
+        let fresh: serde_json::Value = serde_json::from_str(&send(&app, Method::POST, "/api/access/pairing", &same, "").await.2).unwrap();
+        access.pairings.lock().values_mut().for_each(|exp| *exp = Instant::now());
+        let expired = json!({ "code": fresh["code"], "name": "Late" }).to_string();
+        assert_eq!(send(&app, Method::POST, "/api/access/pair", &[], &expired).await.0, StatusCode::UNAUTHORIZED);
+        let saved = std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap();
+        assert!(!saved.contains(&token) && saved.contains(&hex(&digest(&token))) && saved.contains("Pixel"));
+        assert_eq!(Access::open(&dir).unwrap().state.lock().apps.len(), 1);
+        std::fs::remove_file(dir.join("cert.pem")).unwrap();
+        let none: serde_json::Value = serde_json::from_str(&send(&app, Method::POST, "/api/access/pairing", &same, "").await.2).unwrap();
+        assert_eq!(none["qr"]["cert_sha256"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn app_token_authorizes_media_but_not_management_and_revocation_stops_it() {
+        let dir = temp_dir();
+        let (access, cookie) = claimed(&dir).await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = fake_api(&access, hits.clone());
+        let (_, token) = paired(&app, &cookie).await;
+        let auth = format!("Bearer {token}");
+        let bearer = [("authorization", auth.as_str())];
+        let range = [("authorization", auth.as_str()), ("range", "bytes=0-1")];
+        assert_eq!(send(&app, Method::GET, "/api/record/files", &bearer, "").await.0, StatusCode::OK);
+        assert_eq!(send(&app, Method::POST, "/api/play", &bearer, "").await.0, StatusCode::OK);
+        assert_eq!(send(&app, Method::GET, "/api/record/download?file=a.wav", &range, "").await.0, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        for (method, uri) in [(Method::POST, "/api/access/pairing"), (Method::GET, "/api/access/apps"), (Method::DELETE, "/api/access/apps/x")] {
+            assert_eq!(send(&app, method, uri, &bearer, "").await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let (_, _, list) = send(&app, Method::GET, "/api/access/apps", &[("cookie", cookie.as_str())], "").await;
+        assert!(!list.contains(&token) && !list.contains("token_sha256"));
+        let id = serde_json::from_str::<serde_json::Value>(&list).unwrap()["apps"][0]["id"].as_str().unwrap().to_string();
+        let same = [("cookie", cookie.as_str()), ("origin", "http://raspair.local:8080")];
+        assert_eq!(send(&app, Method::DELETE, &format!("/api/access/apps/{id}"), &[("cookie", cookie.as_str())], "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, Method::DELETE, &format!("/api/access/apps/{id}"), &same, "").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(send(&app, Method::DELETE, &format!("/api/access/apps/{id}"), &same, "").await.0, StatusCode::NOT_FOUND);
+        for (method, uri, headers) in [(Method::GET, "/api/record/files", &bearer[..]), (Method::GET, "/api/record/download?file=a.wav", &range[..]), (Method::GET, "/api/record/download?file=a.wav", &bearer[..])] {
+            assert_eq!(send(&app, method, uri, headers, "").await.0, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(std::fs::read_to_string(dir.join(ACCESS_FILE)).unwrap().contains(r#""apps":[]"#));
+    }
+
+    #[tokio::test]
+    async fn legacy_state_loads_and_failed_attempts_are_throttled() {
+        let dir = temp_dir();
+        let (access, _) = claimed(&dir).await;
+        let admin = access.state.lock().admin.clone().unwrap();
+        std::fs::write(dir.join(ACCESS_FILE), json!({ "admin": admin }).to_string()).unwrap();
+        let access = Access::open(&dir).unwrap();
+        assert!(access.claimed() && access.state.lock().apps.is_empty());
+        let app = routes(access);
+        for _ in 0..FAIL_LIMIT {
+            assert_eq!(send(&app, Method::POST, "/api/access/pair", &[], r#"{"code":"guess","name":"x"}"#).await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(send(&app, Method::POST, "/api/access/pair", &[], r#"{"code":"guess","name":"x"}"#).await.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send(&app, Method::POST, "/api/access/login", &[], r#"{"passphrase":"correct horse"}"#).await.0, StatusCode::TOO_MANY_REQUESTS);
     }
 }
