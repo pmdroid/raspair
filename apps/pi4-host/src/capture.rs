@@ -13,13 +13,198 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Container {
+    S16Le,
+    #[cfg_attr(not(test), allow(dead_code))]
+    S24Le3,
+    S24LeMsbIn32,
+    S32Le,
+}
+
+impl Container {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::S16Le => 2,
+            Self::S24Le3 => 3,
+            Self::S24LeMsbIn32 | Self::S32Le => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+    pub container: Container,
+}
+
+impl PcmFormat {
+    pub fn capture(sample_rate: u32, channels: u16, bits: u16) -> Self {
+        let (bits, container) = match bits {
+            16 => (16, Container::S16Le),
+            32 => (32, Container::S32Le),
+            _ => (24, Container::S24LeMsbIn32),
+        };
+        Self { sample_rate, channels, bits, container }
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.channels as usize * self.container.bytes()
+    }
+
+    fn pad(&self) -> u32 {
+        self.container.bytes() as u32 * 8 - self.bits as u32
+    }
+
+    pub fn encode(&self, samples: &[i32]) -> Vec<u8> {
+        let width = self.container.bytes();
+        let mut out = Vec::with_capacity(samples.len() * width);
+        for &s in samples {
+            out.extend_from_slice(&(s << self.pad()).to_le_bytes()[..width]);
+        }
+        out
+    }
+
+    pub fn decode(&self, pcm: &[u8]) -> Vec<i32> {
+        let width = self.container.bytes();
+        pcm.chunks_exact(width)
+            .map(|c| {
+                let mut b = [0u8; 4];
+                b[4 - width..].copy_from_slice(c);
+                i32::from_le_bytes(b) >> (32 - self.bits as u32)
+            })
+            .collect()
+    }
+
+    pub fn rms_dbfs(&self, pcm: &[u8]) -> f64 {
+        let samples = self.decode(pcm);
+        if samples.is_empty() {
+            return -120.0;
+        }
+        let full = (1u64 << (self.bits - 1)) as f64;
+        let sum: f64 = samples.iter().map(|&s| (s as f64 / full).powi(2)).sum();
+        let rms = (sum / samples.len() as f64).sqrt();
+        if rms < 1e-12 {
+            -120.0
+        } else {
+            20.0 * rms.log10()
+        }
+    }
+}
+
 /// One capture block: interleaved little-endian PCM.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PcmBlock {
     pub samples: bytes::Bytes,
+    pub format: PcmFormat,
+    pub epoch: u64,
+    pub first_frame: u64,
     /// Frames (per channel) in this block.
     pub frames: u32,
     pub rms_dbfs: f64,
+}
+
+impl PcmBlock {
+    pub fn end_frame(&self) -> u64 {
+        self.first_frame + self.frames as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gap {
+    pub expected: Option<(u64, u64)>,
+    pub resumed: (u64, u64),
+}
+
+#[derive(Debug)]
+pub enum PcmEvent {
+    Block(PcmBlock),
+    Gap(Gap),
+}
+
+pub struct PcmSubscriber {
+    rx: broadcast::Receiver<PcmBlock>,
+    next: Option<(u64, u64)>,
+    lagged: bool,
+    pending: Option<PcmBlock>,
+}
+
+impl PcmSubscriber {
+    fn accept(&mut self, block: PcmBlock) -> PcmEvent {
+        let at = (block.epoch, block.first_frame);
+        let expected = self.next.replace((block.epoch, block.end_frame()));
+        if std::mem::take(&mut self.lagged) || expected.is_some_and(|e| e != at) {
+            self.pending = Some(block);
+            PcmEvent::Gap(Gap { expected, resumed: at })
+        } else {
+            PcmEvent::Block(block)
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<PcmEvent> {
+        if let Some(block) = self.pending.take() {
+            return Some(PcmEvent::Block(block));
+        }
+        loop {
+            match self.rx.recv().await {
+                Ok(block) => return Some(self.accept(block)),
+                Err(broadcast::error::RecvError::Lagged(_)) => self.lagged = true,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<PcmEvent, broadcast::error::TryRecvError> {
+        if let Some(block) = self.pending.take() {
+            return Ok(PcmEvent::Block(block));
+        }
+        loop {
+            match self.rx.try_recv() {
+                Ok(block) => return Ok(self.accept(block)),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => self.lagged = true,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Publisher {
+    tx: broadcast::Sender<PcmBlock>,
+    last_rms: Arc<RwLock<f64>>,
+    format: PcmFormat,
+    epoch: u64,
+    next_frame: u64,
+}
+
+impl Publisher {
+    fn publish(&mut self, pcm: Vec<u8>) {
+        let frames = pcm.len() / self.format.frame_bytes();
+        if frames == 0 || !pcm.len().is_multiple_of(self.format.frame_bytes()) {
+            tracing::error!(bytes = pcm.len(), "capture block is not frame aligned; restarting epoch");
+            self.restart();
+            return;
+        }
+        let rms = self.format.rms_dbfs(&pcm);
+        *self.last_rms.write() = rms;
+        let block = PcmBlock {
+            samples: pcm.into(),
+            format: self.format,
+            epoch: self.epoch,
+            first_frame: self.next_frame,
+            frames: frames as u32,
+            rms_dbfs: rms,
+        };
+        self.next_frame = block.end_frame();
+        let _ = self.tx.send(block);
+    }
+
+    fn restart(&mut self) {
+        self.epoch += 1;
+        self.next_frame = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -31,8 +216,8 @@ pub struct CaptureHandle {
 }
 
 impl CaptureHandle {
-    pub fn subscribe(&self) -> broadcast::Receiver<PcmBlock> {
-        self.tx.subscribe()
+    pub fn subscribe(&self) -> PcmSubscriber {
+        PcmSubscriber { rx: self.tx.subscribe(), next: None, lagged: false, pending: None }
     }
 
     pub fn rms_dbfs(&self) -> f64 {
@@ -57,9 +242,13 @@ pub fn start(cfg: &Config) -> CaptureHandle {
         backend: backend.clone(),
     };
 
-    let sample_rate = cfg.sample_rate;
-    let channels = cfg.channels as usize;
-    let bits = cfg.bits;
+    let mut publisher = Publisher {
+        tx,
+        last_rms: last_rms_dbfs,
+        format: PcmFormat::capture(cfg.sample_rate, cfg.channels, cfg.bits),
+        epoch: 0,
+        next_frame: 0,
+    };
     // Used by ALSA path; kept in scope for all targets so macOS cpal builds stay clean.
     #[cfg_attr(
         not(all(feature = "alsa", target_os = "linux")),
@@ -77,20 +266,12 @@ pub fn start(cfg: &Config) -> CaptureHandle {
                 // Label before the blocking read loop so /api/status shows "alsa"
                 // while capture is live (run_alsa only returns on stop/error).
                 *backend.write() = "alsa";
-                match run_alsa(
-                    &device,
-                    sample_rate,
-                    channels,
-                    bits,
-                    capture_gain_db,
-                    &tx,
-                    &last_rms_dbfs,
-                    &running,
-                ) {
+                match run_alsa(&device, capture_gain_db, &mut publisher, &running) {
                     Ok(()) => return,
                     Err(e) => {
                         tracing::error!(error = %e, "ALSA capture failed; trying next backend");
                         *backend.write() = "starting";
+                        publisher.restart();
                     }
                 }
             }
@@ -98,21 +279,14 @@ pub fn start(cfg: &Config) -> CaptureHandle {
             // cpal: CoreAudio (macOS), etc.
             #[cfg(feature = "cpal")]
             {
-                match run_cpal(
-                    &device,
-                    sample_rate,
-                    channels,
-                    bits,
-                    &tx,
-                    &last_rms_dbfs,
-                    &running,
-                ) {
+                match run_cpal(&device, publisher.clone(), &running) {
                     Ok(()) => {
                         *backend.write() = "cpal";
                         return;
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "cpal capture failed; falling back to silence");
+                        publisher.restart();
                     }
                 }
             }
@@ -130,7 +304,7 @@ pub fn start(cfg: &Config) -> CaptureHandle {
             }
 
             *backend.write() = "silence";
-            run_silence(sample_rate, channels, bits, &tx, &last_rms_dbfs, &running);
+            run_silence(&mut publisher, &running);
         })
         .expect("spawn capture thread");
 
@@ -144,69 +318,16 @@ fn frames_per_block(sample_rate: u32) -> u32 {
     (sample_rate / 100).max(48)
 }
 
-fn run_silence(
-    sample_rate: u32,
-    channels: usize,
-    bits: u16,
-    tx: &broadcast::Sender<PcmBlock>,
-    last_rms: &Arc<RwLock<f64>>,
-    running: &Arc<AtomicBool>,
-) {
-    let frames = frames_per_block(sample_rate);
-    let bytes_per_sample = match bits {
-        16 => 2,
-        _ => 3,
-    };
-    let block_bytes = frames as usize * channels * bytes_per_sample;
-    let period = Duration::from_secs_f64(frames as f64 / sample_rate as f64);
+fn run_silence(publisher: &mut Publisher, running: &Arc<AtomicBool>) {
+    let format = publisher.format;
+    let frames = frames_per_block(format.sample_rate);
+    let block_bytes = frames as usize * format.frame_bytes();
+    let period = Duration::from_secs_f64(frames as f64 / format.sample_rate as f64);
 
-    tracing::info!(sample_rate, channels, bits, "capture: silence generator");
+    tracing::info!(?format, "capture: silence generator");
     while running.load(Ordering::Relaxed) {
-        let samples = bytes::Bytes::from(vec![0u8; block_bytes]);
-        let rms = -120.0_f64;
-        *last_rms.write() = rms;
-        let _ = tx.send(PcmBlock {
-            samples,
-            frames,
-            rms_dbfs: rms,
-        });
+        publisher.publish(vec![0u8; block_bytes]);
         std::thread::sleep(period);
-    }
-}
-
-fn pack_pcm_i16(interleaved: &[i16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(interleaved.len() * 2);
-    for s in interleaved {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    out
-}
-
-fn pack_pcm_i24(interleaved: &[i32]) -> Vec<u8> {
-    // i32 samples already in 24-bit range (−2^23..2^23−1); store as 3-byte LE.
-    let mut out = Vec::with_capacity(interleaved.len() * 3);
-    for &s in interleaved {
-        let v = s.clamp(-(1 << 23), (1 << 23) - 1);
-        let b = v.to_le_bytes();
-        out.extend_from_slice(&b[..3]);
-    }
-    out
-}
-
-fn rms_from_f32(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return -120.0;
-    }
-    let mut sum = 0.0_f64;
-    for &s in samples {
-        let x = s as f64;
-        sum += x * x;
-    }
-    let rms = (sum / samples.len() as f64).sqrt();
-    if rms < 1e-12 {
-        -120.0
-    } else {
-        20.0 * rms.log10()
     }
 }
 
@@ -215,11 +336,7 @@ fn rms_from_f32(samples: &[f32]) -> f64 {
 #[cfg(feature = "cpal")]
 fn run_cpal(
     device_hint: &str,
-    sample_rate: u32,
-    channels: usize,
-    bits: u16,
-    tx: &broadcast::Sender<PcmBlock>,
-    last_rms: &Arc<RwLock<f64>>,
+    publisher: Publisher,
     running: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -250,106 +367,20 @@ fn run_cpal(
         "cpal: opening input (CoreAudio on macOS)"
     );
 
-    let mut config: StreamConfig = supported.clone().into();
-    // Prefer configured rate/channels when the device accepts them; otherwise keep default.
-    config.sample_rate = cpal::SampleRate(sample_rate);
-    config.channels = channels as u16;
-    // If build_input_stream fails with custom rate, fall back to device default below.
-
-    let err_fn = |e| tracing::error!(error = %e, "cpal stream error");
-
-    let frames_target = frames_per_block(sample_rate) as usize;
-    let ch = channels.max(1);
-    let bits = if bits == 16 { 16 } else { 24 };
-
-    // Buffer accumulate to ~10 ms blocks.
-    let accum = Arc::new(parking_lot::Mutex::new(Vec::<f32>::new()));
-    let accum2 = accum.clone();
-    let tx2 = tx.clone();
-    let last2 = last_rms.clone();
-    let run2 = running.clone();
-
-    // Prefer device default config first (fewest reopen failures on macOS).
-    let stream_config: StreamConfig = supported.clone().into();
-    // Optionally try user rate later only if we want — for the fast loop, default is fine.
-    let _ = (config, sample_rate);
+    let format = publisher.format;
+    let config = StreamConfig {
+        channels: format.channels,
+        sample_rate: cpal::SampleRate(format.sample_rate),
+        buffer_size: cpal::BufferSize::Default,
+    };
 
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => device.build_input_stream(
-            &stream_config,
-            move |data: &[f32], _| {
-                if !run2.load(Ordering::Relaxed) {
-                    return;
-                }
-                let mut buf = accum2.lock();
-                buf.extend_from_slice(data);
-                let need = frames_target * ch;
-                while buf.len() >= need {
-                    let chunk: Vec<f32> = buf.drain(..need).collect();
-                    let rms = rms_from_f32(&chunk);
-                    *last2.write() = rms;
-                    let pcm = match bits {
-                        16 => {
-                            let i16s: Vec<i16> = chunk
-                                .iter()
-                                .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-                                .collect();
-                            pack_pcm_i16(&i16s)
-                        }
-                        _ => {
-                            let i32s: Vec<i32> = chunk
-                                .iter()
-                                .map(|s| (s.clamp(-1.0, 1.0) * 8_388_607.0) as i32)
-                                .collect();
-                            pack_pcm_i24(&i32s)
-                        }
-                    };
-                    let _ = tx2.send(PcmBlock {
-                        samples: bytes::Bytes::from(pcm),
-                        frames: frames_target as u32,
-                        rms_dbfs: rms,
-                    });
-                }
-            },
-            err_fn,
-            None,
-        )?,
-        SampleFormat::I16 => {
-            let accum2 = accum.clone();
-            let tx2 = tx.clone();
-            let last2 = last_rms.clone();
-            let run2 = running.clone();
-            device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _| {
-                    if !run2.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let mut buf = accum2.lock();
-                    for &s in data {
-                        buf.push(s as f32 / 32768.0);
-                    }
-                    let need = frames_target * ch;
-                    while buf.len() >= need {
-                        let chunk: Vec<f32> = buf.drain(..need).collect();
-                        let rms = rms_from_f32(&chunk);
-                        *last2.write() = rms;
-                        let i16s: Vec<i16> = chunk
-                            .iter()
-                            .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-                            .collect();
-                        let pcm = pack_pcm_i16(&i16s);
-                        let _ = tx2.send(PcmBlock {
-                            samples: bytes::Bytes::from(pcm),
-                            frames: frames_target as u32,
-                            rms_dbfs: rms,
-                        });
-                    }
-                },
-                err_fn,
-                None,
-            )?
-        }
+        SampleFormat::F32 => cpal_input(&device, &config, publisher, running, |s: f32, bits| {
+            (s.clamp(-1.0, 1.0) as f64 * ((1i64 << (bits - 1)) - 1) as f64).round() as i32
+        })?,
+        SampleFormat::I16 => cpal_input(&device, &config, publisher, running, |s: i16, bits| {
+            (s as i32) << (bits - 16)
+        })?,
         other => {
             anyhow::bail!("unsupported cpal sample format: {other:?}");
         }
@@ -364,44 +395,80 @@ fn run_cpal(
     Ok(())
 }
 
+#[cfg(feature = "cpal")]
+fn cpal_input<T: cpal::SizedSample + Send + 'static>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut publisher: Publisher,
+    running: &Arc<AtomicBool>,
+    convert: fn(T, u16) -> i32,
+) -> anyhow::Result<cpal::Stream> {
+    use cpal::traits::DeviceTrait;
+
+    let format = publisher.format;
+    // Buffer accumulate to ~10 ms blocks.
+    let need = frames_per_block(format.sample_rate) as usize * format.channels as usize;
+    let mut buf = Vec::<i32>::with_capacity(need * 2);
+    let run = running.clone();
+    Ok(device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            if !run.load(Ordering::Relaxed) {
+                return;
+            }
+            buf.extend(data.iter().map(|&s| convert(s, format.bits)));
+            while buf.len() >= need {
+                let pcm = format.encode(&buf[..need]);
+                buf.drain(..need);
+                publisher.publish(pcm);
+            }
+        },
+        |e| tracing::error!(error = %e, "cpal stream error"),
+        None,
+    )?)
+}
+
 // -------------------- ALSA (Linux / Pi) --------------------
 
 #[cfg(feature = "alsa")]
 fn run_alsa(
     device: &str,
-    sample_rate: u32,
-    channels: usize,
-    bits: u16,
     gain_db: f64,
-    tx: &broadcast::Sender<PcmBlock>,
-    last_rms: &Arc<RwLock<f64>>,
+    publisher: &mut Publisher,
     running: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     use alsa::pcm::{Access, Format, HwParams, PCM};
     use alsa::{Direction, ValueOr};
 
+    let format = publisher.format;
+    // bcm2835 I2S: use S32_LE for 24/32-bit (left-justified 24 in 32-bit slots).
+    // S24_3LE is unavailable; S24_LE packing is ambiguous on this link.
+    let alsa_format = match format.container {
+        Container::S16Le => Format::s16(),
+        _ => Format::s32(),
+    };
     let pcm = PCM::new(device, Direction::Capture, false)?;
     {
         let hwp = HwParams::any(&pcm)?;
-        hwp.set_channels(channels as u32)?;
-        hwp.set_rate(sample_rate, ValueOr::Nearest)?;
-        // bcm2835 I2S: use S32_LE for 24/32-bit (left-justified 24 in 32-bit slots).
-        // S24_3LE is unavailable; S24_LE packing is ambiguous on this link.
-        hwp.set_format(match bits {
-            16 => Format::s16(),
-            _ => Format::s32(),
-        })?;
+        hwp.set_channels(format.channels as u32)?;
+        hwp.set_rate(format.sample_rate, ValueOr::Nearest)?;
+        hwp.set_format(alsa_format)?;
         hwp.set_access(Access::RWInterleaved)?;
         pcm.hw_params(&hwp)?;
     }
+    {
+        let hwp = pcm.hw_params_current()?;
+        let negotiated = (hwp.get_rate()?, hwp.get_channels()?, hwp.get_format()?);
+        let requested = (format.sample_rate, format.channels as u32, alsa_format);
+        anyhow::ensure!(
+            negotiated == requested,
+            "ALSA negotiated {negotiated:?} instead of {requested:?}"
+        );
+    }
     pcm.prepare()?;
 
-    let frames = frames_per_block(sample_rate);
-    let bytes_per_sample = match bits {
-        16 => 2,
-        _ => 4, // S32_LE slots (24-bit payload left-justified when bits=24)
-    };
-    let mut buf = vec![0u8; frames as usize * channels * bytes_per_sample];
+    let frames = frames_per_block(format.sample_rate);
+    let mut buf = vec![0u8; frames as usize * format.frame_bytes()];
     let io = pcm.io_bytes();
     let gain = if gain_db.abs() < 0.01 {
         1.0
@@ -409,34 +476,21 @@ fn run_alsa(
         10f64.powf(gain_db / 20.0)
     };
 
-    tracing::info!(
-        device,
-        sample_rate,
-        channels,
-        bits,
-        gain_db,
-        "ALSA capture started"
-    );
+    tracing::info!(device, ?format, gain_db, "ALSA capture started");
 
     while running.load(Ordering::Relaxed) {
         match io.readi(&mut buf) {
             Ok(n) if n > 0 => {
-                let n_frames = n as u32;
-                let used = n_frames as usize * channels * bytes_per_sample;
+                let used = n * format.frame_bytes();
                 if (gain - 1.0).abs() > 1e-6 {
-                    apply_gain_inplace(&mut buf[..used], bits, gain);
+                    apply_gain_inplace(&mut buf[..used], &format, gain);
                 }
-                let rms = rms_dbfs_bytes(&buf[..used], bits);
-                *last_rms.write() = rms;
-                let _ = tx.send(PcmBlock {
-                    samples: bytes::Bytes::copy_from_slice(&buf[..used]),
-                    frames: n_frames,
-                    rms_dbfs: rms,
-                });
+                publisher.publish(buf[..used].to_vec());
             }
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "ALSA read error; re-prepare");
+                publisher.restart();
                 let _ = pcm.prepare();
             }
         }
@@ -446,68 +500,122 @@ fn run_alsa(
 
 /// Scale interleaved PCM in place. Clamps to full-scale to avoid wrap distortion.
 #[cfg(feature = "alsa")]
-fn apply_gain_inplace(pcm: &mut [u8], bits: u16, gain: f64) {
-    match bits {
-        16 => {
-            for chunk in pcm.chunks_exact_mut(2) {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 * gain;
-                let v = s.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-                chunk.copy_from_slice(&v.to_le_bytes());
-            }
+fn apply_gain_inplace(pcm: &mut [u8], format: &PcmFormat, gain: f64) {
+    let max = ((1i64 << (format.bits - 1)) - 1) as f64;
+    let scaled: Vec<i32> = format
+        .decode(pcm)
+        .iter()
+        .map(|&s| (s as f64 * gain).round().clamp(-max - 1.0, max) as i32)
+        .collect();
+    pcm.copy_from_slice(&format.encode(&scaled));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn publisher(format: PcmFormat, capacity: usize) -> Publisher {
+        let (tx, _) = broadcast::channel(capacity);
+        Publisher { tx, last_rms: Arc::new(RwLock::new(-120.0)), format, epoch: 0, next_frame: 0 }
+    }
+
+    fn handle(p: &Publisher) -> CaptureHandle {
+        CaptureHandle {
+            tx: p.tx.clone(),
+            last_rms_dbfs: p.last_rms.clone(),
+            running: Arc::new(AtomicBool::new(true)),
+            backend: Arc::new(RwLock::new("test")),
         }
-        _ => {
-            // 24/32: S32_LE slots (24-bit left-justified when bits=24).
-            for chunk in pcm.chunks_exact_mut(4) {
-                let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64 * gain;
-                let v = s.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-                chunk.copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn block(event: PcmEvent) -> PcmBlock {
+        match event {
+            PcmEvent::Block(b) => b,
+            PcmEvent::Gap(g) => panic!("unexpected gap {g:?}"),
+        }
+    }
+
+    #[test]
+    fn extreme_vectors_round_trip_in_every_container() {
+        let cases = [
+            (16, Container::S16Le, vec![0x00, 0x80], vec![0xff, 0x7f]),
+            (24, Container::S24Le3, vec![0x00, 0x00, 0x80], vec![0xff, 0xff, 0x7f]),
+            (24, Container::S24LeMsbIn32, vec![0x00, 0x00, 0x00, 0x80], vec![0x00, 0xff, 0xff, 0x7f]),
+        ];
+        for (bits, container, min_bytes, max_bytes) in cases {
+            let format = PcmFormat { sample_rate: 48_000, channels: 2, bits, container };
+            let (min, max) = (-(1i32 << (bits - 1)), (1i32 << (bits - 1)) - 1);
+            let samples = vec![min, max, max, min, 0, -1, 1, min + 1, max - 1, 0];
+            let pcm = format.encode(&samples);
+            assert_eq!(pcm.len(), samples.len() / 2 * format.frame_bytes(), "{container:?}");
+            assert_eq!(&pcm[..container.bytes()], &min_bytes[..], "{container:?}");
+            assert_eq!(&pcm[container.bytes()..2 * container.bytes()], &max_bytes[..], "{container:?}");
+            assert_eq!(format.decode(&pcm), samples, "{container:?}");
+            assert!(format.rms_dbfs(&format.encode(&[min, min])).abs() < 1e-9, "{container:?}");
+        }
+        assert_eq!(PcmFormat::capture(48_000, 2, 24).container, Container::S24LeMsbIn32);
+        assert_eq!(PcmFormat::capture(48_000, 2, 16).container, Container::S16Le);
+    }
+
+    #[test]
+    fn frame_positions_follow_frames_at_every_rate() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let format = PcmFormat::capture(rate, 2, 24);
+            let mut p = publisher(format, 64);
+            let mut sub = handle(&p).subscribe();
+            let sizes = [frames_per_block(rate), 1, 7, frames_per_block(rate) * 3];
+            let mut expected = 0u64;
+            for frames in sizes {
+                p.publish(vec![0u8; frames as usize * format.frame_bytes()]);
+                let b = block(sub.try_recv().unwrap());
+                assert_eq!((b.epoch, b.first_frame, b.frames, b.format), (0, expected, frames, format), "{rate}");
+                expected = b.end_frame();
             }
+            assert_eq!(expected, sizes.iter().map(|&f| f as u64).sum::<u64>());
+        }
+    }
+
+    #[test]
+    fn restart_and_misaligned_blocks_are_gaps_for_every_subscriber() {
+        let format = PcmFormat::capture(48_000, 2, 16);
+        let mut p = publisher(format, 64);
+        let h = handle(&p);
+        let mut subs = [h.subscribe(), h.subscribe()];
+        p.publish(vec![0u8; 480 * 4]);
+        p.restart();
+        p.publish(vec![0u8; 480 * 4]);
+        p.publish(vec![0u8; 3]);
+        p.publish(vec![0u8; 480 * 4]);
+        for sub in &mut subs {
+            assert_eq!(block(sub.try_recv().unwrap()).first_frame, 0);
+            assert!(matches!(sub.try_recv().unwrap(), PcmEvent::Gap(Gap { expected: Some((0, 480)), resumed: (1, 0) })));
+            assert_eq!(block(sub.try_recv().unwrap()).epoch, 1);
+            assert!(matches!(sub.try_recv().unwrap(), PcmEvent::Gap(Gap { expected: Some((1, 480)), resumed: (2, 0) })));
+            assert_eq!(block(sub.try_recv().unwrap()).epoch, 2);
+            assert!(sub.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn lagging_subscriber_sees_gap_instead_of_spliced_audio() {
+        let format = PcmFormat::capture(48_000, 2, 16);
+        let mut p = publisher(format, 2);
+        let mut sub = handle(&p).subscribe();
+        for _ in 0..5 {
+            p.publish(vec![0u8; 480 * 4]);
+        }
+        match sub.recv().await.unwrap() {
+            PcmEvent::Gap(gap) => assert_eq!(gap, Gap { expected: None, resumed: (0, 3 * 480) }),
+            PcmEvent::Block(b) => panic!("lag hidden; got block at {}", b.first_frame),
+        }
+        assert_eq!(block(sub.recv().await.unwrap()).first_frame, 3 * 480);
+        assert_eq!(block(sub.recv().await.unwrap()).first_frame, 4 * 480);
+        for _ in 0..4 {
+            p.publish(vec![0u8; 480 * 4]);
+        }
+        match sub.recv().await.unwrap() {
+            PcmEvent::Gap(gap) => assert_eq!(gap, Gap { expected: Some((0, 5 * 480)), resumed: (0, 7 * 480) }),
+            PcmEvent::Block(b) => panic!("lag hidden; got block at {}", b.first_frame),
         }
     }
 }
-
-#[cfg(feature = "alsa")]
-fn rms_dbfs_bytes(pcm: &[u8], bits: u16) -> f64 {
-    if pcm.is_empty() {
-        return -120.0;
-    }
-    let mut sum = 0.0_f64;
-    let mut n = 0_usize;
-    match bits {
-        16 => {
-            for chunk in pcm.chunks_exact(2) {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
-                sum += s * s;
-                n += 1;
-            }
-        }
-        32 => {
-            for chunk in pcm.chunks_exact(4) {
-                let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
-                    / 2_147_483_648.0;
-                sum += s * s;
-                n += 1;
-            }
-        }
-        _ => {
-            // 24-bit left-justified in 32-bit I2S slot (high 24 bits).
-            for chunk in pcm.chunks_exact(4) {
-                let raw = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) >> 8;
-                let s = raw as f64 / 8_388_608.0;
-                sum += s * s;
-                n += 1;
-            }
-        }
-    }
-    if n == 0 {
-        return -120.0;
-    }
-    let rms = (sum / n as f64).sqrt();
-    if rms < 1e-12 {
-        -120.0
-    } else {
-        20.0 * rms.log10()
-    }
-}
-
-
