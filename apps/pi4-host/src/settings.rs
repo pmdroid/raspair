@@ -505,3 +505,107 @@ pub fn which_fpcalc() -> Option<PathBuf> {
 
 
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Flaky(Arc<AtomicBool>);
+
+    impl Fs for Flaky {
+        fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+            DiskFs.read(path)
+        }
+        fn write_atomic(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("disk full"));
+            }
+            DiskFs.write_atomic(path, data)
+        }
+    }
+
+    fn config() -> Config {
+        let root = std::env::temp_dir().join(format!("raspair-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        Config { state_dir: root.join("state"), record_dir: root.join("rec"), ..Config::default() }
+    }
+
+    fn open(cfg: &Config) -> (Arc<SettingsStore>, Arc<AtomicBool>) {
+        let fail = Arc::new(AtomicBool::new(false));
+        (SettingsStore::open_with(cfg, Box::new(Flaky(fail.clone()))).unwrap(), fail)
+    }
+
+    #[test]
+    fn failed_save_leaves_prior_values_effective() {
+        let cfg = config();
+        let (store, fail) = open(&cfg);
+        store.patch(Some(1), &json!({"detection": {"audio_start_threshold_db": -40.0}})).unwrap();
+        let on_disk = std::fs::read(cfg.state_dir.join(FILE)).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        assert!(matches!(store.patch(Some(2), &json!({"detection": {"audio_start_threshold_db": -30.0}})), Err(SettingsError::Save(_))));
+        assert_eq!((store.view()["revision"].as_u64(), store.get().audio_start_threshold_db), (Some(2), -40.0));
+        assert_eq!(std::fs::read(cfg.state_dir.join(FILE)).unwrap(), on_disk);
+        assert_eq!(open(&cfg).0.get().audio_start_threshold_db, -40.0);
+    }
+
+    #[test]
+    fn migration_imports_legacy_values_once_without_deleting_them() {
+        let cfg = Config { capture_device: "hw:CARD=sndrpihifiberry".into(), ..config() };
+        let legacy = cfg.record_dir.parent().unwrap().join("settings.json");
+        std::fs::write(&legacy, r#"{"audio_start_threshold_db": -38.5, "track_stop_hold_ms": 4000, "auto_record": true}"#).unwrap();
+        let r = open(&cfg).0.get();
+        assert_eq!((r.audio_start_threshold_db, r.track_stop_hold_ms, r.auto_record), (-38.5, 4000, true));
+        assert_eq!((r.capture_device.as_str(), r.record_dir.clone()), ("hw:CARD=sndrpihifiberry", cfg.record_dir.display().to_string()));
+        std::fs::write(&legacy, r#"{"audio_start_threshold_db": -10.0}"#).unwrap();
+        assert_eq!(open(&cfg).0.get().audio_start_threshold_db, -38.5);
+    }
+
+    #[test]
+    fn corrupt_json_never_resets_configured_values() {
+        let cfg = config();
+        std::fs::write(cfg.record_dir.parent().unwrap().join("settings.json"), "{\"device_name\":").unwrap();
+        assert!(SettingsStore::open(&cfg).is_err() && !cfg.state_dir.join(FILE).exists());
+        let cfg = config();
+        let store = open(&cfg).0;
+        store.patch(Some(1), &json!({"streaming": {"device_name": "Den"}})).unwrap();
+        store.patch(Some(2), &json!({"streaming": {"volume_db": -20.0}})).unwrap();
+        std::fs::write(cfg.state_dir.join(FILE), "{").unwrap();
+        let recovered = open(&cfg).0;
+        assert_eq!((recovered.get().device_name.as_str(), recovered.view()["revision"].as_u64()), ("Den", Some(2)));
+        std::fs::write(cfg.state_dir.join(PREVIOUS), "[]").unwrap();
+        assert!(SettingsStore::open(&cfg).is_err());
+    }
+
+    #[test]
+    fn session_restart_fields_stay_pending_until_reopen() {
+        let cfg = config();
+        let store = open(&cfg).0;
+        store.patch(Some(1), &json!({"detection": {"track_stop_hold_ms": 5000, "audio_stop_timeout_sec": 30}})).unwrap();
+        assert_eq!((store.view()["pending"].clone(), store.view()["apply"]["detection.track_stop_hold_ms"].clone()), (json!(["detection.track_stop_hold_ms"]), json!("session_restart")));
+        assert_eq!((store.get().track_stop_hold_ms, store.get().audio_stop_timeout_sec), (2500, 30));
+        let (reopened, mut applied) = (open(&cfg).0, cfg.clone());
+        reopened.apply_to(&mut applied);
+        assert_eq!((reopened.view()["pending"].clone(), applied.track_stop_hold_ms), (json!([]), 5000));
+    }
+
+    #[test]
+    fn unknown_fields_invalid_values_and_stale_revisions_are_rejected() {
+        let store = open(&config()).0;
+        assert!(matches!(store.patch(Some(1), &json!({"detection": {"rate": 1}})), Err(SettingsError::UnknownField(f)) if f == "detection.rate"));
+        assert!(matches!(store.patch(Some(1), &json!({"streaming": {"volume_db": 3.0}})), Err(SettingsError::Invalid(_))));
+        assert!(matches!(store.patch(Some(1), &json!({"streaming": {"volume_db": "loud"}})), Err(SettingsError::Invalid(_))));
+        store.patch(Some(1), &json!({"streaming": {"device_name": "Den"}})).unwrap();
+        assert!(matches!(store.patch(Some(1), &json!({"streaming": {"device_name": "Lounge"}})), Err(SettingsError::Conflict { expected: 1, current: 2 })));
+        assert_eq!(store.get().device_name, "Den");
+    }
+
+    #[test]
+    fn reads_and_debug_output_never_reveal_keys() {
+        let cfg = config();
+        let store = open(&cfg).0;
+        store.patch(Some(1), &json!({"identity": {"acoustid_api_key": "sekrit-key-123", "music_id_enabled": true}})).unwrap();
+        assert!(!store.view().to_string().contains("sekrit") && store.view()["effective"]["identity"]["acoustid_configured"] == true);
+        assert!(!format!("{:?}", store.get()).contains("sekrit") && !serde_json::to_string(&store.get()).unwrap().contains("sekrit"));
+        assert_eq!(&*open(&cfg).0.get().acoustid_api_key, "sekrit-key-123");
+    }
+}
