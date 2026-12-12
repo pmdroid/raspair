@@ -12,7 +12,7 @@ use crate::music_id;
 use crate::record::Recorder;
 use crate::settings::{SettingsPatch, SettingsStore};
 use crate::stats::Stats;
-use crate::stream_tap::{self, StreamParams};
+use crate::stream_tap;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -160,8 +160,7 @@ async fn api_root_get(State(st): State<AppState>) -> Json<Value> {
 }
 
 async fn stream_get(State(st): State<AppState>) -> Response {
-    let params = StreamParams::from_config(&st.cfg);
-    stream_tap::axum_live_response(st.capture.clone(), params)
+    stream_tap::axum_live_response(st.capture.clone())
 }
 
 fn status_json(st: &AppState) -> Value {

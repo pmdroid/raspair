@@ -8,7 +8,7 @@
 //! (RIFF/data sizes = 0xFFFFFFFF). Wire capture may be 96 kHz S32; we pack and
 //! optionally decimate.
 
-use crate::capture::CaptureHandle;
+use crate::capture::{CaptureHandle, PcmEvent};
 use crate::config::Config;
 use axum::body::Body;
 use axum::http::{header, StatusCode};
@@ -17,7 +17,6 @@ use bytes::Bytes;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
 
 /// Android `CaptureRecorder.CAPTURE_PORT`.
 pub const DEFAULT_STREAM_PORT: u16 = 8088;
@@ -28,29 +27,11 @@ pub const STREAM_CHANNELS: u16 = 2;
 pub const STREAM_BITS: u16 = 24;
 const STREAM_BYTES_PER_SAMPLE: usize = 3;
 
-#[derive(Clone)]
-pub struct StreamParams {
-    pub wire_rate: u32,
-    pub wire_bits: u16,
-    pub channels: u16,
-}
-
-impl StreamParams {
-    pub fn from_config(cfg: &Config) -> Self {
-        Self {
-            wire_rate: cfg.sample_rate,
-            wire_bits: cfg.bits,
-            channels: cfg.channels,
-        }
-    }
-}
-
 /// Spawn TCP server on `cfg.stream_port` (default 8088).
 pub fn start_tcp_server(capture: CaptureHandle, cfg: &Config) {
     let port = cfg.stream_port;
-    let params = StreamParams::from_config(cfg);
     tokio::spawn(async move {
-        if let Err(e) = run_tcp_server(capture, port, params).await {
+        if let Err(e) = run_tcp_server(capture, port).await {
             tracing::error!(error = %e, port, "capture stream TCP server failed");
         }
     });
@@ -59,7 +40,6 @@ pub fn start_tcp_server(capture: CaptureHandle, cfg: &Config) {
 async fn run_tcp_server(
     capture: CaptureHandle,
     port: u16,
-    params: StreamParams,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!(
@@ -71,9 +51,8 @@ async fn run_tcp_server(
     loop {
         let (sock, peer) = listener.accept().await?;
         let cap = capture.clone();
-        let p = params.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve_tcp_client(sock, cap, p).await {
+            if let Err(e) = serve_tcp_client(sock, cap).await {
                 tracing::debug!(error = %e, %peer, "capture stream client closed");
             }
         });
@@ -83,7 +62,6 @@ async fn run_tcp_server(
 async fn serve_tcp_client(
     mut sock: TcpStream,
     capture: CaptureHandle,
-    params: StreamParams,
 ) -> anyhow::Result<()> {
     // Drain HTTP request (path ignored; any GET is fine).
     let mut req = [0u8; 1024];
@@ -97,29 +75,30 @@ async fn serve_tcp_client(
     let mut rx = capture.subscribe();
     loop {
         match rx.recv().await {
-            Ok(block) => {
+            Some(PcmEvent::Block(block)) => {
                 let pcm = wire_to_stream_pcm(
                     &block.samples,
-                    params.wire_bits,
-                    params.wire_rate,
-                    params.channels,
+                    block.format.bits,
+                    block.format.sample_rate,
+                    block.format.channels,
                 );
                 if pcm.is_empty() {
                     continue;
                 }
                 sock.write_all(&pcm).await?;
             }
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                tracing::debug!(lagged = n, "capture stream lagged");
+            Some(PcmEvent::Gap(gap)) => {
+                tracing::debug!(?gap, "capture stream discontinuity; closing");
+                break;
             }
-            Err(broadcast::error::RecvError::Closed) => break,
+            None => break,
         }
     }
     Ok(())
 }
 
 /// Axum handler body for `/capture.wav` / `/stream` on the main HTTP port.
-pub fn axum_live_response(capture: CaptureHandle, params: StreamParams) -> Response {
+pub fn axum_live_response(capture: CaptureHandle) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
         let preamble = Bytes::from(http_body_wav_only());
@@ -127,24 +106,18 @@ pub fn axum_live_response(capture: CaptureHandle, params: StreamParams) -> Respo
             return;
         }
         let mut sub = capture.subscribe();
-        loop {
-            match sub.recv().await {
-                Ok(block) => {
-                    let pcm = wire_to_stream_pcm(
-                        &block.samples,
-                        params.wire_bits,
-                        params.wire_rate,
-                        params.channels,
-                    );
-                    if pcm.is_empty() {
-                        continue;
-                    }
-                    if tx.send(Ok(Bytes::from(pcm))).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+        while let Some(PcmEvent::Block(block)) = sub.recv().await {
+            let pcm = wire_to_stream_pcm(
+                &block.samples,
+                block.format.bits,
+                block.format.sample_rate,
+                block.format.channels,
+            );
+            if pcm.is_empty() {
+                continue;
+            }
+            if tx.send(Ok(Bytes::from(pcm))).await.is_err() {
+                break;
             }
         }
     });

@@ -1,4 +1,4 @@
-use crate::capture::PcmBlock;
+use crate::capture::{PcmBlock, PcmFormat};
 use crate::config::Config;
 use crate::record::{block_dbfs_wire, Recorder};
 
@@ -110,7 +110,7 @@ pub enum Fault {
 pub fn replay(pcm: &[i16], faults: &[Fault], mut sink: impl FnMut(u64, &PcmBlock)) {
     for (idx, chunk) in pcm.chunks(BLOCK * 2).enumerate() {
         let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let block = PcmBlock { rms_dbfs: block_dbfs_wire(&bytes, 16), frames: (chunk.len() / 2) as u32, samples: bytes.into() };
+        let block = PcmBlock { rms_dbfs: block_dbfs_wire(&bytes, 16), format: PcmFormat::capture(RATE as u32, 2, 16), epoch: 0, first_frame: (idx * BLOCK) as u64, frames: (chunk.len() / 2) as u32, samples: bytes.into() };
         let copies = faults.iter().fold(1, |c, f| match f {
             Fault::Drop(i) if *i == idx => 0,
             Fault::Duplicate(i) if *i == idx => 2,

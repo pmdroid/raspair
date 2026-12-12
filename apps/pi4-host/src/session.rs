@@ -3,7 +3,7 @@
 //! Live capture PCM is also pushed into active AirPlay sessions.
 
 use crate::airplay::AirplayManager;
-use crate::capture::CaptureHandle;
+use crate::capture::{CaptureHandle, PcmEvent};
 use crate::chromecast::ChromecastManager;
 use crate::control::{ControlState, SessionIntent, TargetType};
 use crate::music_id;
@@ -54,7 +54,7 @@ pub async fn run(rt: SessionRuntime) {
         let mut got = 0;
         loop {
             match rx.try_recv() {
-                Ok(block) => {
+                Ok(PcmEvent::Block(block)) => {
                     got += 1;
                     rt.stats.tick_capture();
                     rt.recorder.write_pcm(&block.samples);
@@ -71,14 +71,20 @@ pub async fn run(rt: SessionRuntime) {
                         &mut below_since,
                     );
                 }
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
-                    tracing::debug!(lagged = n, "capture consumer lagged");
+                Ok(PcmEvent::Gap(gap)) => {
+                    tracing::warn!(?gap, "capture discontinuity");
+                    if rt.recorder.is_recording() {
+                        let _ = rt.recorder.stop();
+                        if let Err(e) = rt.recorder.start(None) {
+                            tracing::warn!(error = %e, "recording restart after discontinuity failed");
+                        }
+                    }
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
                     tracing::error!("capture channel closed");
                     return;
                 }
+                Err(_) => break,
             }
             if got > 32 {
                 break;
