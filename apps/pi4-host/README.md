@@ -29,6 +29,7 @@ Standalone **Rust** host that mirrors the ESP32-P4 / C5 firmware control surface
 | **Legacy** Pi OS inject | `deploy/image/*` (**deprecated**) |
 | QEMU smoke | `scripts/qemu-smoke.sh` |
 | Pi OS service install/repair | `sudo vinyl-bridge-pi install` |
+| Lost admin passphrase | `sudo vinyl-bridge-pi recover` (new setup credential; recordings and settings kept) |
 | SSH install (running Linux) | `scripts/install-on-running-pi.sh` |
 
 ## Features (Cargo)
@@ -83,8 +84,8 @@ make build-pi             # or: just build-pi
 
 ## Web management UI
 
-Open **`http://127.0.0.1:8080/`** (macOS loop) or **`http://vinyl-bridge.local/`**
-on the appliance. Embedded SPA (`static/index.html`):
+Open **`http://127.0.0.1:8080/`** (macOS loop) or **`https://vinyl-bridge.local/`**
+on an installed Pi (self-signed certificate from `install`; no :8088 capture port). Embedded SPA (`static/index.html`):
 
 - Settings (gate thresholds, auto-record, music ID key)
 - Speaker scan / select / play / stop / volume

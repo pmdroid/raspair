@@ -79,8 +79,9 @@ pub fn install(sys: &mut dyn System, exe: &[u8]) -> Result<Outcome> {
     sys.run(&["systemctl", "restart", "vinyl-bridge-helper.service"])?;
     sys.run(&["systemctl", "restart", "vinyl-bridge.service"])?;
     let cfg: crate::config::Config = sys.read(Path::new(CONFIG)).and_then(|t| toml::from_str(&String::from_utf8_lossy(&t)).ok()).unwrap_or_default();
-    let port = cfg.http_bind.rsplit_once(':').map(|(_, p)| p).filter(|p| *p != "80").map(|p| format!(":{p}")).unwrap_or_default();
-    Ok(Outcome { url: format!("http://{}.local{port}/", cfg.mdns_hostname), credential })
+    let (scheme, default_port) = if cfg.tls_cert.is_some() { ("https", "443") } else { ("http", "80") };
+    let port = cfg.http_bind.rsplit_once(':').map(|(_, p)| p).filter(|p| *p != default_port).map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(Outcome { url: format!("{scheme}://{}.local{port}/", cfg.mdns_hostname), credential })
 }
 
 fn root_dir(sys: &mut dyn System, dir: &str, mode: u32, owner: Owner) -> Result<()> {
@@ -241,7 +242,9 @@ mod tests {
     fn fresh_install_plans_root_owned_binary_and_unprivileged_unit() {
         let mut sys = FakeSystem::default();
         let out = install(&mut sys, b"exe").unwrap();
-        assert_eq!(out.url, "http://vinyl-bridge.local/");
+        assert_eq!(out.url, "https://vinyl-bridge.local/");
+        let cfg: crate::config::Config = toml::from_str(CONFIG_TEXT).unwrap();
+        assert_eq!((cfg.tls_cert.as_deref(), cfg.tls_key.as_deref()), (Some(Path::new(CERT)), Some(Path::new(KEY))));
         assert_eq!(out.credential.as_deref().map(str::len), Some(32));
         assert!(sys.commands[0].starts_with("useradd --system"));
         assert_eq!(sys.commands.iter().filter(|c| c.starts_with("openssl")).count(), 1);

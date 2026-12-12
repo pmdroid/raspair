@@ -41,13 +41,21 @@ pub struct AppState {
 
 pub const LIVE_ROUTES: [&str; 3] = ["/capture.wav", "/stream", "/stream.wav"];
 
-pub fn router(state: AppState) -> Router {
-    let access = state.access.clone();
+fn media_routes(access: &Arc<Access>) -> Router<AppState> {
     let mut media = Router::new();
     // Live capture stream (ESP capture_tap / Chromecast PCM URL parity)
     for path in LIVE_ROUTES {
         media = media.route(path, get(stream_get));
     }
+    access::protect(media, access, true)
+}
+
+pub fn media_router(state: AppState) -> Router {
+    access::restrict_origins(media_routes(&state.access).with_state(state))
+}
+
+pub fn router(state: AppState) -> Router {
+    let access = state.access.clone();
     let api = Router::new()
         // Core API (p4-bridge parity)
         .route("/api/status", get(status_get))
@@ -79,7 +87,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ui", get(ui_get))
         .route("/ui/", get(ui_get))
         .route("/licenses", get(licenses_get))
-        .merge(access::protect(media, &access, true))
+        .merge(media_routes(&access))
         .merge(access::protect(api, &access, false))
         .fallback(get(asset_get))
         .with_state(state)

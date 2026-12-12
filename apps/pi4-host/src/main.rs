@@ -38,10 +38,14 @@ use crate::settings::SettingsStore;
 use crate::stats::Stats;
 use crate::webapi::AppState;
 use anyhow::{Context, Result};
+use axum::Router;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::rustls;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -71,6 +75,8 @@ enum Command {
     Install,
     #[command(about = "Run the restricted root system helper (started by systemd)")]
     Helper,
+    #[command(about = "Issue a new setup credential so the next claim replaces the admin (run with sudo)")]
+    Recover,
 }
 
 #[tokio::main]
@@ -118,10 +124,21 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(Command::Recover) = cli.command {
+        anyhow::ensure!(unsafe { libc::geteuid() } == 0, "recover must run as root: sudo vinyl-bridge-pi recover");
+        let credential = access::recover(&cfg.state_dir, Some(install::service_ids()?))?;
+        install::System::run(&mut install::HostSystem, &["systemctl", "try-restart", "vinyl-bridge.service"])?;
+        println!("Admin recovery armed. Claim the device again with this setup credential: {credential}");
+        return Ok(());
+    }
+    let tls = tls_config(&cfg)?;
     let settings = SettingsStore::open(&cfg).context("settings")?;
     settings.apply_to(&mut cfg);
     let snap = settings.get();
-    let access = access::Access::open(&cfg.state_dir).context("access")?;
+    let access = access::Access::open_with(&cfg.state_dir, cfg.tls_cert.as_deref().unwrap_or(std::path::Path::new(install::CERT))).context("access")?;
+    if tls.is_some() {
+        access.set_secure();
+    }
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -176,25 +193,103 @@ async fn main() -> Result<()> {
         recorder,
         stats,
         settings,
-        http_port,
+        http_port: match (&tls, cfg.media_bind.as_deref()) {
+            (None, _) => http_port,
+            (Some(_), Some(bind)) => parse_port(bind).unwrap_or(80),
+            (Some(_), None) => {
+                tracing::warn!("TLS without media_bind: Chromecast cannot play the HTTPS stream");
+                http_port
+            }
+        },
         stream_port: cfg.stream_port,
         stream_token: access.stream_token().to_string(),
     };
     tokio::spawn(session::run(rt));
 
+    let media = webapi::media_router(state.clone());
+    let tap_cfg = cfg.clone();
     // Live capture tap (Android CAPTURE_PORT / ESP capture_tap parity).
-    stream_tap::start_tcp_server(capture, &cfg, access);
+    serve(&cfg, tls, webapi::router(state), media, move || stream_tap::start_tcp_server(capture, &tap_cfg, access)).await
+}
 
-    let addr: SocketAddr = cfg
-        .http_bind
-        .parse()
-        .with_context(|| format!("parse http_bind {}", cfg.http_bind))?;
-    let app = webapi::router(state);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind {addr}"))?;
-    tracing::info!(%addr, "HTTP API + web UI listening");
-    axum::serve(listener, app).await?;
+fn tls_config(cfg: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let (cert, key) = match (&cfg.tls_cert, &cfg.tls_key) {
+        (None, None) => return Ok(None),
+        (Some(cert), Some(key)) => (cert, key),
+        _ => anyhow::bail!("tls_cert and tls_key must be set together"),
+    };
+    let certs = CertificateDer::pem_file_iter(cert).and_then(|i| i.collect::<Result<Vec<_>, _>>()).with_context(|| format!("read {}", cert.display()))?;
+    anyhow::ensure!(!certs.is_empty(), "{} holds no certificate", cert.display());
+    let key = PrivateKeyDer::from_pem_file(key).with_context(|| format!("read {}", key.display()))?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("load TLS certificate and key")?;
+    Ok(Some(Arc::new(config)))
+}
+
+struct TlsListener {
+    rx: tokio::sync::mpsc::Receiver<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
+    addr: SocketAddr,
+}
+
+impl TlsListener {
+    fn new(tcp: TcpListener, config: Arc<rustls::ServerConfig>) -> Result<Self> {
+        let addr = tcp.local_addr()?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = tcp.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let (acceptor, tx) = (acceptor.clone(), tx.clone());
+                tokio::spawn(async move {
+                    if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                        let _ = tx.send((tls, peer)).await;
+                    }
+                });
+            }
+        });
+        Ok(Self { rx, addr })
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.addr)
+    }
+}
+
+async fn serve(cfg: &Config, tls: Option<Arc<rustls::ServerConfig>>, app: Router, media: Router, start_tap: impl FnOnce()) -> Result<()> {
+    let addr: SocketAddr = cfg.http_bind.parse().with_context(|| format!("parse http_bind {}", cfg.http_bind))?;
+    let listener = TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
+    let Some(tls) = tls else {
+        start_tap();
+        tracing::info!(%addr, "HTTP API + web UI listening");
+        return Ok(axum::serve(listener, app).await?);
+    };
+    if let Some(bind) = &cfg.media_bind {
+        let media_listener = TcpListener::bind(bind).await.with_context(|| format!("bind media {bind}"))?;
+        tracing::info!(addr = %bind, "plain-HTTP live stream listening");
+        tokio::spawn(async move { axum::serve(media_listener, media).await });
+    }
+    tracing::info!(%addr, "HTTPS API + web UI listening");
+    axum::serve(TlsListener::new(listener, tls)?, app).await?;
     Ok(())
 }
 
@@ -217,4 +312,70 @@ fn target_from_cfg(t: &TargetConfig) -> SpeakerTarget {
 fn parse_port(bind: &str) -> Option<u16> {
     bind.rsplit_once(':')
         .and_then(|(_, p)| p.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::tests::temp_dir;
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn installed_config(dir: &std::path::Path) -> Config {
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let status = std::process::Command::new("openssl").args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj", "/CN=vinyl-bridge.local", "-keyout"]).arg(&key).arg("-out").arg(&cert).stderr(std::process::Stdio::null()).status().unwrap();
+        assert!(status.success());
+        let mut cfg: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        cfg.http_bind = format!("127.0.0.1:{}", free_port());
+        cfg.media_bind = Some(format!("127.0.0.1:{}", free_port()));
+        cfg.stream_port = free_port();
+        (cfg.tls_cert, cfg.tls_key, cfg.state_dir) = (Some(cert), Some(key), dir.to_path_buf());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn installed_config_serves_https_and_no_raw_capture_port() {
+        let dir = temp_dir();
+        let cfg = installed_config(&dir);
+        let access = access::Access::open(&dir).unwrap();
+        let media = access::restrict_origins(access::protect(Router::new().route("/stream.wav", get(|| async { "RIFF" })), &access, true));
+        let tapped = Arc::new(AtomicBool::new(false));
+        let (tls, app, flag, c) = (tls_config(&cfg).unwrap(), access::routes(access.clone()), tapped.clone(), cfg.clone());
+        assert!(tls.is_some());
+        tokio::spawn(async move { serve(&c, tls, app, media, move || flag.store(true, Ordering::SeqCst)).await });
+        let client = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let mut health = None;
+        for _ in 0..100 {
+            if let Ok(res) = client.get(format!("https://{}/api/health", cfg.http_bind)).send().await {
+                health = Some((res.status(), res.text().await.unwrap()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (code, body) = health.expect("HTTPS listener");
+        assert!(code.is_success() && body.contains(r#""ok":true"#), "{body}");
+        assert!(client.get(format!("http://{}/api/health", cfg.http_bind)).send().await.is_err());
+        assert!(TcpStream::connect(("127.0.0.1", cfg.stream_port)).await.is_err());
+        assert!(!tapped.load(Ordering::SeqCst));
+        let media = format!("http://{}", cfg.media_bind.as_deref().unwrap());
+        assert_eq!(client.get(format!("{media}/stream.wav")).send().await.unwrap().status(), 401);
+        assert_eq!(client.get(format!("{media}/api/health")).send().await.unwrap().status(), 404);
+        let res = client.get(format!("{media}/stream.wav?t={}", access.stream_token())).send().await.unwrap();
+        assert_eq!((res.status().as_u16(), res.text().await.unwrap()), (200, "RIFF".to_string()));
+    }
+
+    #[test]
+    fn half_present_or_unreadable_tls_fails_closed() {
+        let dir = temp_dir();
+        let cfg = installed_config(&dir);
+        for (cert, key) in [(cfg.tls_cert.clone(), None), (None, cfg.tls_key.clone()), (cfg.tls_cert.clone(), Some(dir.join("missing.pem"))), (cfg.tls_key.clone(), cfg.tls_key.clone()), (cfg.tls_cert.clone(), cfg.tls_cert.clone())] {
+            let c = Config { tls_cert: cert, tls_key: key, ..cfg.clone() };
+            assert!(tls_config(&c).is_err(), "{:?} {:?}", c.tls_cert, c.tls_key);
+        }
+        assert!(tls_config(&Config::default()).unwrap().is_none());
+    }
 }
