@@ -3654,6 +3654,7 @@ version = "0.1.0"
 dependencies = [
  "airplay-core",
  "alsa",
+ "alsa-sys",
  "anyhow",
  "argon2",
  "axum",

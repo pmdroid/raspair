@@ -9,6 +9,7 @@
 
 mod access;
 mod airplay;
+mod audio_devices;
 mod capture;
 mod chromecast;
 mod collection;
@@ -156,6 +157,8 @@ async fn main() -> Result<()> {
         .map(target_from_cfg)
         .collect();
     let control = ControlState::new(snap.volume_db, initial_targets);
+    let inventory = audio_devices::system_inventory(&cfg.capture_device, None);
+    tracing::info!(capture_devices = inventory.capture.len(), active = ?inventory.active, "audio devices probed");
     let capture = capture::start(&cfg);
     let recorder = Recorder::new(&cfg);
     let stats = Arc::new(Stats::new());
