@@ -19,7 +19,7 @@ default = ["cpal"]
 # Portable capture (CoreAudio / WASAPI / Pulse). Preferred for macOS daily dev.
 cpal = ["dep:cpal"]
 # Linux/Pi line-in. Feature-gated so macOS builds never pull libasound.
-alsa = ["dep:alsa"]
+alsa = ["dep:alsa", "dep:alsa-sys"]
 
 [dependencies]
 anyhow = "1"
@@ -59,6 +59,7 @@ airplay-core = { path = "../../crates/airplay-core" }
 # Optional capture backends
 cpal = { version = "0.15", optional = true }
 alsa = { version = "0.9", optional = true }
+alsa-sys = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

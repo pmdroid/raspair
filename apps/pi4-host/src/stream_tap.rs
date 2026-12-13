@@ -272,7 +272,7 @@ mod tests {
 
     fn idle_capture() -> CaptureHandle {
         let (tx, _) = tokio::sync::broadcast::channel(1);
-        CaptureHandle { tx, last_rms_dbfs: Arc::new(RwLock::new(-120.0)), running: Arc::new(AtomicBool::new(false)), backend: Arc::new(RwLock::new("test")) }
+        CaptureHandle { tx, last_rms_dbfs: Arc::new(RwLock::new(-120.0)), running: Arc::new(AtomicBool::new(false)), backend: Arc::new(RwLock::new("test")), negotiated: Default::default() }
     }
 
     async fn raw(access: &Arc<Access>, request: &str) -> String {

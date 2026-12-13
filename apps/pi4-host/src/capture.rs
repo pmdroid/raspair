@@ -6,6 +6,7 @@
 //! Produces interleaved little-endian PCM and RMS dBFS for the signal gate
 //! (same role as `i2s_capture` on ESP).
 
+use crate::audio_devices::Combo;
 use crate::config::Config;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,6 +214,7 @@ pub struct CaptureHandle {
     pub last_rms_dbfs: Arc<RwLock<f64>>,
     pub running: Arc<AtomicBool>,
     pub backend: Arc<RwLock<&'static str>>,
+    pub negotiated: Arc<RwLock<Option<Combo>>>,
 }
 
 impl CaptureHandle {
@@ -227,6 +229,10 @@ impl CaptureHandle {
     pub fn backend(&self) -> &'static str {
         *self.backend.read()
     }
+
+    pub fn negotiated(&self) -> Option<Combo> {
+        self.negotiated.read().clone()
+    }
 }
 
 pub fn start(cfg: &Config) -> CaptureHandle {
@@ -234,12 +240,14 @@ pub fn start(cfg: &Config) -> CaptureHandle {
     let last_rms_dbfs = Arc::new(RwLock::new(-120.0));
     let running = Arc::new(AtomicBool::new(true));
     let backend = Arc::new(RwLock::new("starting"));
+    let negotiated = Arc::new(RwLock::new(None));
 
     let handle = CaptureHandle {
         tx: tx.clone(),
         last_rms_dbfs: last_rms_dbfs.clone(),
         running: running.clone(),
         backend: backend.clone(),
+        negotiated: negotiated.clone(),
     };
 
     let mut publisher = Publisher {
@@ -254,7 +262,7 @@ pub fn start(cfg: &Config) -> CaptureHandle {
         not(all(feature = "alsa", target_os = "linux")),
         allow(unused_variables)
     )]
-    let capture_gain_db = cfg.capture_gain_db;
+    let (capture_gain_db, negotiated) = (cfg.capture_gain_db, negotiated);
     let device = cfg.capture_device.clone();
 
     std::thread::Builder::new()
@@ -266,11 +274,12 @@ pub fn start(cfg: &Config) -> CaptureHandle {
                 // Label before the blocking read loop so /api/status shows "alsa"
                 // while capture is live (run_alsa only returns on stop/error).
                 *backend.write() = "alsa";
-                match run_alsa(&device, capture_gain_db, &mut publisher, &running) {
+                match run_alsa(&device, capture_gain_db, &mut publisher, &running, &negotiated) {
                     Ok(()) => return,
                     Err(e) => {
                         tracing::error!(error = %e, "ALSA capture failed; trying next backend");
                         *backend.write() = "starting";
+                        *negotiated.write() = None;
                         publisher.restart();
                     }
                 }
@@ -436,6 +445,7 @@ fn run_alsa(
     gain_db: f64,
     publisher: &mut Publisher,
     running: &Arc<AtomicBool>,
+    negotiated_out: &RwLock<Option<Combo>>,
 ) -> anyhow::Result<()> {
     use alsa::pcm::{Access, Format, HwParams, PCM};
     use alsa::{Direction, ValueOr};
@@ -464,6 +474,8 @@ fn run_alsa(
             negotiated == requested,
             "ALSA negotiated {negotiated:?} instead of {requested:?}"
         );
+        let name = if negotiated.2 == Format::s16() { "S16_LE" } else { "S32_LE" };
+        *negotiated_out.write() = Some(Combo { rate: negotiated.0, channels: negotiated.1, bits: format.bits as u32, format: name });
     }
     pcm.prepare()?;
 
@@ -525,6 +537,7 @@ mod tests {
             last_rms_dbfs: p.last_rms.clone(),
             running: Arc::new(AtomicBool::new(true)),
             backend: Arc::new(RwLock::new("test")),
+            negotiated: Default::default(),
         }
     }
 

@@ -9,6 +9,7 @@
 
 mod access;
 mod airplay;
+mod audio_devices;
 mod capture;
 mod chromecast;
 mod collection;
