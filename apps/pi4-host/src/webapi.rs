@@ -3,6 +3,7 @@
 
 use crate::access::{self, Access};
 use crate::airplay::AirplayManager;
+use crate::audio_devices;
 use crate::capture::CaptureHandle;
 use crate::chromecast::ChromecastManager;
 use crate::collection;
@@ -77,6 +78,8 @@ pub fn router(state: AppState) -> Router {
             "/api/settings",
             get(settings_get).put(settings_put).post(settings_put),
         )
+        .route("/api/audio/devices", get(audio_devices_get))
+        .route("/api/audio/level-test", post(audio_level_post))
         .route("/api/collection", get(collection_get))
         .route("/api/record/identify", post(record_identify_post))
         .route("/api/record/tag", post(record_tag_post))
@@ -254,6 +257,32 @@ async fn speakers_get(State(st): State<AppState>) -> Json<Value> {
     st.mdns.mark_browsed();
     let speakers = st.mdns.speakers();
     Json(json!({ "speakers": speakers }))
+}
+
+async fn audio_devices_get(State(st): State<AppState>) -> Response {
+    let (configured, negotiated) = (st.cfg.capture_device.clone(), st.capture.negotiated());
+    match tokio::task::spawn_blocking(move || audio_devices::system_inventory(&configured, negotiated)).await {
+        Ok(inventory) => Json(inventory).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LevelTest {
+    device: String,
+    ms: Option<u64>,
+}
+
+async fn audio_level_post(State(st): State<AppState>, Json(req): Json<LevelTest>) -> Response {
+    let (configured, wanted) = (st.cfg.capture_device.clone(), req.device.clone());
+    let ids = tokio::task::spawn_blocking(move || (audio_devices::system_resolve(&configured), audio_devices::system_resolve(&wanted))).await;
+    let active = match ids {
+        Ok((Some(active), Some(wanted))) if active == wanted && st.capture.negotiated().is_some() => active,
+        _ => return (StatusCode::CONFLICT, Json(json!({ "error": "level test measures only the active capture device", "configured": st.cfg.capture_device }))).into_response(),
+    };
+    let ms = req.ms.unwrap_or(1000).clamp(100, 5000);
+    let level = audio_devices::measure(&mut st.capture.subscribe(), std::time::Duration::from_millis(ms)).await;
+    Json(json!({ "device": active, "ms": ms, "format": st.capture.negotiated(), "level": level })).into_response()
 }
 
 async fn stats_get(State(st): State<AppState>) -> Json<Value> {
