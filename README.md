@@ -11,7 +11,7 @@ turntable ──► ADC (I2S / USB) ──► vinyl-bridge-pi ──► AirPlay 
 | [`apps/pi4-host`](apps/pi4-host) | `vinyl-bridge-pi`: capture, signal gate, recording, HTTP control API, Buildroot appliance image |
 | [`apps/airplay-rs`](apps/airplay-rs) | `airplay-core` AirPlay 2 sender library and the `airplay` CLI |
 
-Extracted with history from `pmdroid/vinyl-repo` (`feat/vinyl-management`), where the ESP32 firmware and the Android app still live.
+The ESP32 firmware and Android companion app are in [pmdroid/vinyl-esp32](https://github.com/pmdroid/vinyl-esp32).
 
 ## Development tools
 
