@@ -472,8 +472,14 @@ where
             if let Some(tv) = display {
                 std::thread::scope(|scope| {
                     let worker = scope.spawn(|| tv.run(&queue, || shared.lock().unwrap().status.clone(), &remote));
+                    // Cancel the scoped worker even if the audio sink unwinds.
+                    struct StopDisplay<'a>(&'a Cancellation);
+                    impl Drop for StopDisplay<'_> {
+                        fn drop(&mut self) { self.0.cancel(); }
+                    }
+                    let guard = StopDisplay(&tv.options.cancellation);
                     let result = play();
-                    tv.options.cancellation.cancel();
+                    drop(guard);
                     if worker.join().is_err() {
                         log::warn!("Apple TV display worker stopped unexpectedly");
                     }

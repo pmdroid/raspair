@@ -77,7 +77,10 @@ impl Display {
             let held = matches!(current.state, PlayerState::Held { .. });
             if playing || held {
                 if let Some(id) = current.position.entry {
-                    let key = (id, current.position.epoch, playing);
+                    // A seek while paused changes the position without starting
+                    // a new epoch. During playback the TV advances its own clock.
+                    let paused_at = held.then_some(current.position.audible_frames);
+                    let key = (id, current.position.epoch, paused_at);
                     if last != Some(key) {
                         publish(
                             tv.primary(),
