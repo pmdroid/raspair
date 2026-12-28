@@ -177,6 +177,7 @@ pub struct Client {
     buffered: Option<BufferedStream>,
     buffered_id: i64,
     trial_alac: bool,
+    instance_id: u64,
     timing: Option<TimingServer>,
     ptp: Option<Arc<PtpClock>>,
     events: Option<EventChannel>,
@@ -217,6 +218,8 @@ impl Client {
             streamer: None,
             buffered: None,
             buffered_id: 0,
+            // The lower six bytes double as a locally administered unicast MAC.
+            instance_id: (rand::random::<u64>() & !(3 << 40)) | (2 << 40),
             trial_alac: std::env::var("AP2_ALAC_PRIMER").as_deref() == Ok("1"),
             timing: None,
             ptp: None,
@@ -433,7 +436,7 @@ impl Client {
                 .context("enable channel encryption")?;
         }
 
-        let client_instance = rand_hex(8);
+        let client_instance = format!("{:016X}", self.instance_id);
         rtsp.set_default_header("DACP-ID", &client_instance);
         rtsp.set_default_header("Active-Remote", &rand_u32().to_string());
         rtsp.set_default_header("Client-Instance", &client_instance);
@@ -771,10 +774,25 @@ impl Client {
             log::warn!("fp-setup failed (continuing to SETUP anyway): {e}");
         }
 
-        // PTP is needed for any buffered stream, not just group mode.
-        if stream_type == StreamType::Buffered {
+        let early_record = self.trial_alac
+            && stream_type == StreamType::Buffered
+            && codec == AudioCodec::Alac
+            && audio_format == setup::AUDIO_FORMAT_ALAC_48000_24_2
+            && !self.group_mode
+            && dev.tight_sync_id().is_empty();
+        let tv_trial = early_record && dev.is_apple_tv();
+        if tv_trial && self.ptp.is_none() {
+            let ip = dev.ipv4.context("Apple TV clock negotiation requires IPv4")?;
+            self.ptp = Some(Arc::new(PtpClock::apple_tv(ip, self.instance_id)?));
+        } else if stream_type == StreamType::Buffered {
             self.start_ptp(&dev)?;
         }
+        let tv_peer = if tv_trial {
+            let clock = self.ptp.as_ref().unwrap().clock_id();
+            Some(setup::TimingPeerInfo::extended(&session_uuid, &self.local_ip, Some(clock)))
+        } else {
+            None
+        };
 
         // Decide early which audio key the group-unicast fallback will use so
         // that FairPlay ekey/eiv can be derived before the group SETUP.
@@ -839,13 +857,20 @@ impl Client {
             );
             setup::new_group_session_setup(&self.rtsp_path, &params)?
         } else {
-            setup::new_base_setup(
+            let mac = if tv_trial {
+                let bytes = self.ptp.as_ref().unwrap().clock_id().to_be_bytes();
+                bytes[2..].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+            } else {
+                dev.record.device_id.clone()
+            };
+            setup::base_setup_with_peer(
                 &self.rtsp_path,
-                &dev.record.device_id,
+                &mac,
                 &session_uuid,
                 timing_protocol,
                 timing_port,
                 &local_addresses,
+                tv_peer.as_ref(),
             )?
         };
         let base_resp = self.rtsp_mut().do_request(base_req).context("session SETUP")?;
@@ -917,14 +942,12 @@ impl Client {
         let base_seq = control_streamer.seq();
         let base_rtp = control_streamer.rtp_timestamp();
 
-        let early_record = self.trial_alac
-            && stream_type == StreamType::Buffered
-            && codec == AudioCodec::Alac
-            && audio_format == setup::AUDIO_FORMAT_ALAC_48000_24_2
-            && !self.group_mode
-            && dev.tight_sync_id().is_empty();
         if early_record {
-            self.record_before_setup(&addr)?;
+            self.record_before_setup(&addr, tv_peer.as_ref())?;
+            if tv_trial {
+                let follow_tv = std::env::var("AP2_TV_CLOCK").as_deref() == Ok("receiver");
+                self.ptp.as_ref().unwrap().peers_registered(follow_tv);
+            }
         }
 
         let stream_req = setup::new_stream_setup(
@@ -1055,7 +1078,7 @@ impl Client {
         }
     }
 
-    fn record_before_setup(&mut self, receiver: &str) -> Result<()> {
+    fn record_before_setup(&mut self, receiver: &str, sender: Option<&setup::TimingPeerInfo>) -> Result<()> {
         log::info!("buffered ALAC trial: RECORD before stream SETUP for {receiver}");
         let mut record = setup::new_record(&self.rtsp_path);
         record.set_header("Range", "npt=0-");
@@ -1063,9 +1086,23 @@ impl Client {
         record.set_header("X-Apple-ProtocolVersion", "1");
         expect_ok(self.rtsp_mut().do_request(record)?).context("pre-stream RECORD")?;
 
+        if let Some(sender) = sender {
+            let tv = setup::TimingPeerInfo::extended(&rand_uuid(), receiver, None);
+            let req = setup::new_set_peers_x(sender, &tv)?;
+            let resp = self.rtsp_mut().do_request(req).context("Apple TV SETPEERSX")?;
+            log::info!("Apple TV SETPEERSX returned {}", resp.status_code);
+            match resp.status_code {
+                200 => return Ok(()),
+                400 | 404 | 405 | 501 => log::warn!("retrying with SETPEERS"),
+                _ => return expect_ok(resp).context("Apple TV SETPEERSX"),
+            }
+        }
         let peers = [self.local_ip.clone(), receiver.to_owned()];
         let req = setup::new_set_peers("/peer-list-changed", &peers)?;
         let resp = self.rtsp_mut().do_request(req).context("pre-stream SETPEERS")?;
+        if sender.is_some() {
+            return expect_ok(resp).context("Apple TV SETPEERS fallback");
+        }
         if resp.status_code != 200 {
             log::warn!("SETPEERS returned {} (continuing)", resp.status_code);
         }
@@ -1999,12 +2036,6 @@ fn build_fairplay_ekey() -> Vec<u8> {
     ekey
 }
 
-fn rand_hex(n: usize) -> String {
-    let mut b = vec![0u8; n];
-    rand::thread_rng().fill_bytes(&mut b);
-    b.iter().map(|x| format!("{x:02X}")).collect()
-}
-
 fn rand_uuid() -> String {
     let mut b = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut b);
@@ -2026,12 +2057,22 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// If the Doubletake `fp-m3` helper is present at the repo's `bin/fp-m3`,
-    /// exercise the subprocess oracle path against the repository's captured M2
-    /// test vector. This is a lightweight integration check: it proves we can
-    /// spawn the helper, pass hex, and receive/validate a 164-byte FPLY M3.
     #[test]
     fn standalone_alac_records_before_setup_and_primes_before_anchor() {
+        run_trial("AudioAccessory5,1", false);
+    }
+
+    #[test]
+    fn apple_tv_registers_matching_clock_before_stream_setup() {
+        run_trial("AppleTV14,1", false);
+    }
+
+    #[test]
+    fn apple_tv_retries_plain_peers_on_unsupported_method() {
+        run_trial("AppleTV14,1", true);
+    }
+
+    fn run_trial(model: &str, reject_extended: bool) {
         use std::net::{Ipv4Addr, TcpListener};
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
         let data = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2041,10 +2082,22 @@ mod tests {
         socket.set_read_timeout(timeout).unwrap();
         let (peer, _) = control.accept().unwrap();
         peer.set_read_timeout(timeout).unwrap();
+        let clock = Arc::new(PtpClock::locked(42));
+        let clock_id = clock.clock_id();
+        let tv = model.starts_with("AppleTV");
         let receiver = std::thread::spawn(move || {
             let mut reader = BufReader::new(peer);
             let mut audio = None;
-            for expected in ["POST", "SETUP", "RECORD", "SETPEERS", "SETUP", "SET_PARAMETER", "SETRATEANCHORTIME"] {
+            let mut expected_methods = vec!["POST", "SETUP", "RECORD"];
+            if tv {
+                expected_methods.push("SETPEERSX");
+            }
+            if !tv || reject_extended {
+                expected_methods.push("SETPEERS");
+            }
+            expected_methods.extend(["SETUP", "SET_PARAMETER", "SETRATEANCHORTIME"]);
+            let mut sender = None;
+            for expected in expected_methods {
                 let mut headers = String::new();
                 while reader.read_line(&mut headers).unwrap() > 2 {}
                 assert_eq!(headers.split_whitespace().next(), Some(expected));
@@ -2064,6 +2117,13 @@ mod tests {
                             assert_eq!(stream["type"].as_unsigned_integer(), Some(103));
                             serde_json::json!({"streams":[{"type":103, "streamID":1, "dataPort":port}]})
                         } else {
+                            if tv {
+                                let peer = request["timingPeerInfo"].as_dictionary().unwrap();
+                                assert_eq!(peer["ClockID"].as_signed_integer(), Some(clock_id as i64));
+                                assert_eq!(peer["DeviceType"].as_signed_integer(), Some(0));
+                                assert_eq!(request["timingPeerList"].as_array().unwrap()[0], request["timingPeerInfo"]);
+                                sender = Some(peer.clone());
+                            }
                             serde_json::json!({"eventPort":0})
                         };
                         plist::to_writer_binary(&mut reply, &response).unwrap();
@@ -2071,6 +2131,19 @@ mod tests {
                     "RECORD" => {
                         assert!(headers.contains("RTP-Info: seq=0;rtptime=0"));
                         assert!(body.is_empty());
+                    }
+                    "SETPEERSX" => {
+                        assert!(headers.starts_with("SETPEERSX /peer-list-changed "));
+                        let peers: Vec<plist::Dictionary> = plist::from_bytes(&body).unwrap();
+                        assert_eq!(peers.len(), 2);
+                        assert_eq!(peers[0], sender.take().unwrap());
+                        assert_eq!(peers[0]["Addresses"].as_array().unwrap()[0].as_string(), Some("127.0.0.2"));
+                        assert_eq!(peers[1]["Addresses"].as_array().unwrap()[0].as_string(), Some("127.0.0.1"));
+                        assert_ne!(peers[0]["ID"], peers[1]["ID"]);
+                        assert!(!peers[1].contains_key("ClockID"));
+                        if reject_extended {
+                            status = 501;
+                        }
                     }
                     "SETPEERS" => {
                         assert!(headers.starts_with("SETPEERS /peer-list-changed "));
@@ -2104,17 +2177,21 @@ mod tests {
         client.device = Some(Device {
             name: "TV".into(), host: "localhost".into(), port: 7000,
             ipv4: Some(Ipv4Addr::LOCALHOST), ipv6: None, last_seen: 0,
-            record: crate::protocol::TxtRecord { model: "AppleTV14,1".into(), ..Default::default() },
+            record: crate::protocol::TxtRecord { model: model.into(), ..Default::default() },
         });
         client.local_ip = "127.0.0.2".into();
         client.rtsp_path = "rtsp://127.0.0.1/1".into();
         client.rtsp = Some(RtspClient::from_stream("127.0.0.1", 7000, socket).unwrap());
-        client.set_ptp_clock(Arc::new(PtpClock::locked(42)));
+        client.set_ptp_clock(clock);
         client.setup_buffered(&BufferedAudioFormat::alac_48000_24_stereo()).unwrap();
         client.begin_buffered_playback().unwrap();
         receiver.join().unwrap();
     }
 
+    /// If the Doubletake `fp-m3` helper is present at the repo's `bin/fp-m3`,
+    /// exercise the subprocess oracle path against the repository's captured M2
+    /// test vector. This is a lightweight integration check: it proves we can
+    /// spawn the helper, pass hex, and receive/validate a 164-byte FPLY M3.
     #[test]
     fn fairplay_helper_computes_m3_from_captured_m2() {
         let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

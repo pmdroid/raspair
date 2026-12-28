@@ -92,7 +92,7 @@ AP2_ALAC_PRIMER=1 AP2_ANCHOR_LEAD_MS=2000 AP2_SEND_LEAD_MS=2000 \
   target/release/airplay play song.flac --device "Living Room" --codec alac --debug
 ```
 
-The trial sends RECORD and SETPEERS before type 103 stream SETUP, opens TCP,
+The trial sends RECORD and the peer list before type 103 stream SETUP, opens TCP,
 waits for a PTP timeline, then sends an empty packet before SETRATEANCHORTIME.
 It uses 23-bit sequences and skips the startup FLUSHBUFFERED. Look for
 `buffered ALAC trial` in the log. Verify audible playback, since an accepted
@@ -102,6 +102,22 @@ anchor alone cannot confirm that audio rendered. Repeat without
 The switch applies only to buffered 48 kHz/24-bit ALAC outside group mode
 on devices without a tight-sync ID. Other formats and stereo pairs retain
 their existing startup sequence.
+
+#### Apple TV timing
+
+On standalone Apple TV, the trial sends a sender-first `SETPEERSX` list.
+The sender's clock ID matches the PTP packets and the session SETUP.
+Status 400, 404, 405 or 501 triggers a retry with plain `SETPEERS`. A
+HomePod continues to use plain `SETPEERS` in this trial.
+
+The sender offers its clock first and answers unicast timing requests. Look
+for `Apple TV PTP: receiver is measuring the sender clock` in the debug log.
+If no delay probes arrive in three seconds, the sender switches to following
+the TV and waits for its Announce and Sync messages. To test the TV as the
+grandmaster immediately, add `AP2_TV_CLOCK=receiver` alongside
+`AP2_ALAC_PRIMER=1` in the playback command. The trial requires IPv4 and
+fails startup without a usable timeline. This is a startup decision, so a
+clock change during playback requires reconnecting.
 
 ### Notes
 
