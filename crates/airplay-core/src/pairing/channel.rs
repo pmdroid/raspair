@@ -53,6 +53,13 @@ impl ChannelCipher {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn event_test_peer(secret: &[u8]) -> Self {
+        let mut peer = Self::new_event(secret);
+        std::mem::swap(&mut peer.enc, &mut peer.dec);
+        peer
+    }
+
     fn new(shared_secret: &[u8], salt: &str, write_info: &str, read_info: &str) -> Self {
         Self {
             enc: Direction {

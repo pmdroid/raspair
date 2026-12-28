@@ -24,6 +24,12 @@ struct CachedDevice {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     group_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    speaker_group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speaker_group_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speaker_member: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     tight_sync_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     flags: Option<u64>,
@@ -62,6 +68,9 @@ impl CachedDevice {
                 features: FeatureFlags(self.features),
                 model: self.model.clone(),
                 group_id: self.group_id.clone(),
+                speaker_group: self.speaker_group.clone(),
+                speaker_group_type: self.speaker_group_type,
+                speaker_member: self.speaker_member,
                 tight_sync_id: self.tight_sync_id.clone(),
                 flags: self.flags.unwrap_or_default(),
                 has_flags: self.flags.is_some(),
@@ -85,6 +94,9 @@ impl CachedDevice {
             model: d.record.model.clone(),
             features: d.record.features.0,
             group_id: d.record.group_id.clone(),
+            speaker_group: d.record.speaker_group.clone(),
+            speaker_group_type: d.record.speaker_group_type,
+            speaker_member: d.record.speaker_member,
             tight_sync_id: d.record.tight_sync_id.clone(),
             flags: d.record.has_flags.then_some(d.record.flags),
             password_required: d.record.password_required,
@@ -180,4 +192,38 @@ pub fn load_or_discover(name: &str, timeout: Duration, max_age: Duration) -> Res
 
 fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+#[cfg(test)]
+mod theater_tests {
+    use super::*;
+    use crate::StereoPair;
+
+    fn member(id:u8, group:&str) -> Device {
+        let model = if id == 0 { "AppleTV14,1" } else { "AudioAccessory5,1" };
+        let txt = [format!("deviceid=id{id}"),format!("model={model}"),format!("psgid={group}"),
+            "psgtp=1".into(),format!("pgmid={id}"),format!("gid=unrelated-{id}")];
+        Device { name: "Entertainment Room".into(), host:"test".into(), port:7000,
+            ipv4:Some(Ipv4Addr::new(192,0,2,10+id)),ipv6:None,
+            record:crate::protocol::parse_txt_record(&txt),last_seen:1 }
+    }
+
+    #[test]
+    fn room_uses_only_two_distinct_homepods_and_survives_cache_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("devices.json");
+        let devices = [member(0,"Room"),member(2,"ROOM"),member(1,"room"),member(3,"other")];
+        save_cache(&file,&devices).unwrap();
+        let mut restored = read_cache(&file).unwrap();
+        let tv = restored[0].clone();
+        let pair = StereoPair::theater(&restored,&tv).unwrap();
+        assert_eq!((pair.left.record.device_id.as_str(),pair.right.record.device_id.as_str()),("id1","id2"));
+        assert!(StereoPair::theater(&restored[..2],&tv).is_none());
+        assert!(StereoPair::theater(&restored,&restored[1]).is_none());
+        restored.push(member(3,"room"));
+        assert!(StereoPair::theater(&restored,&tv).is_none());
+        restored.pop();
+        restored[2].record.speaker_member = Some(2);
+        assert!(StereoPair::theater(&restored,&tv).is_none());
+    }
 }

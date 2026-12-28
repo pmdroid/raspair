@@ -276,9 +276,22 @@ where
         Ok(device) => device.clone(),
         Err(e) => return out.fail(USAGE, &format!("{e:#}")),
     };
-    if let Err(e) = preflight(&device.route(), &options.profile, &options.fallback) {
-        return out.fail(code_of(&e), &format!("{}: {e}; pass --fallback with another lossless codec to allow a different format", args.device));
+    let theater = if args.stereo && device.is_theater_tv() {
+        let Some(pair) = StereoPair::theater(devices, &device) else {
+            return out.fail(FAILED, "Room requires two online HomePods. Run airplay discover to refresh, or use --no-stereo to target the TV alone.");
+        };
+        Some(pair)
+    } else { None };
+    let endpoints = match &theater {
+        Some(pair) => vec![&pair.left, &pair.right],
+        None => vec![&device],
+    };
+    for endpoint in endpoints {
+        if let Err(e) = preflight(&endpoint.route(), &options.profile, &options.fallback) {
+            return out.fail(code_of(&e), &format!("{}: {e}; pass --fallback with another lossless codec to allow a different format", endpoint.name));
+        }
     }
+    let scanning = std::time::Instant::now();
     let scanned = match scan(&args.paths, &ScanOptions { recursive: args.recursive, ..ScanOptions::default() }, &Cancellation::default()) {
         Ok(report) => report,
         Err(e) => return out.fail(USAGE, &e.to_string()),
@@ -295,14 +308,18 @@ where
     }
     let devices = if args.stereo { devices.to_vec() } else { Vec::new() };
     let id = device.record.device_id.clone();
-    let pair = StereoPair::resolve(&devices, &device).map(|p| [p.left.name, p.right.name]);
+    let room = theater.is_some();
+    let pair = theater.or_else(|| StereoPair::resolve(&devices, &device)).map(|p| [p.left.name, p.right.name]);
     let text = match &pair {
+        Some([left, right]) if room => format!("Room: {} · audio: {left} + {right} · display and controls: Apple TV", device.name),
         Some([left, right]) => format!("Receiver: {} ({id}), stereo pair {left} + {right}", device.name),
         None => format!("Receiver: {} ({id})", device.name),
     };
     out.emit(json!({"event": "receiver", "id": id, "name": device.name, "stereo": pair}), Some(text));
     out.emit(json!({"event": "queue", "paths": queue.entries().iter().map(|e| &e.path).collect::<Vec<_>>()}), Some(format!("Queue: {} track(s)", queue.len())));
 
+    log::debug!("Track scan and queue setup: {} ms", scanning.elapsed().as_millis());
+    let connecting = std::time::Instant::now();
     let player = Player::play(queue.clone(), connect(device, devices, options));
     let (mut reported, mut ticks, mut stopping) = (false, 0u32, false);
     loop {
@@ -313,6 +330,7 @@ where
         let finished = player.is_finished();
         let status = player.status();
         if let Some(selection) = status.profile.filter(|_| !reported) {
+            log::debug!("Receiver connection and setup: {} ms", connecting.elapsed().as_millis());
             reported = true;
             report_profile(out, &selection);
         }
@@ -361,7 +379,9 @@ pub fn run(input: &[String]) -> i32 {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let tty = stdout.is_terminal();
     let mut out = Out { out: &mut stdout, err: &mut stderr, json: args.json, tty, inline: false };
+    let discovery_start = std::time::Instant::now();
     let found = FileStore::open_default().map_err(anyhow::Error::from).and_then(|store| Ok((store, discovery::load_or_discover("", Duration::from_secs(5), auth::CACHE_AGE)?)));
+    log::debug!("Device lookup: {} ms", discovery_start.elapsed().as_millis());
     let (store, devices) = match found {
         Ok(found) => found,
         Err(e) => return out.fail(FAILED, &format!("{e:#}")),
@@ -488,6 +508,30 @@ pub(crate) mod tests {
 
     fn fake() -> Result<Fake, SessionError> {
         Ok(Fake { profile: None, hold: false })
+    }
+
+    #[test]
+    fn room_selection_checks_both_speakers_even_when_tv_only_advertises_realtime() {
+        let mut tv = device("tv", "Entertainment Room", 1 << 9);
+        tv.record.model = "AppleTV14,1".into();
+        let mut devices = vec![tv, device("one","Left",BUFFERED),device("two","Right",BUFFERED)];
+        for (i,d) in devices.iter_mut().enumerate() {
+            d.record.speaker_group = "room".into();
+            d.record.speaker_group_type = Some(1);
+            d.record.speaker_member = Some(i as u32);
+            d.ipv4 = Some(std::net::Ipv4Addr::new(192,0,2,i as u8 + 1));
+        }
+        assert_eq!(auth::select(&devices,"Entertainment Room").unwrap().record.device_id,"tv");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.wav");
+        write_wav(&path,4800);
+        let input = format!("{} --device tv --codec alac",path.display());
+        let r = run(&input,&devices,fake());
+        assert!(r.connected && r.out.contains("Left + Right"), "{} {}",r.out,r.err);
+        let incomplete = run(&input,&devices[..2],fake());
+        assert!(!incomplete.connected && incomplete.err.contains("two online HomePods"));
+        devices[1].record.features = FeatureFlags(1 << 9);
+        assert!(!run(&input,&devices,fake()).connected);
     }
 
     #[test]

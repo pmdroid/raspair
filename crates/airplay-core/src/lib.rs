@@ -12,6 +12,8 @@ pub mod client;
 pub mod discovery;
 pub mod pairing;
 pub mod player;
+mod media_remote;
+pub mod room;
 pub mod profile;
 pub mod protocol;
 pub mod rtsp;

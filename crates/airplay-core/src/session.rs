@@ -128,6 +128,26 @@ pub struct StereoPair {
 }
 
 impl StereoPair {
+    /// Resolve the selected TV to its two actual audio endpoints. Member
+    /// numbers identify speakers, not left/right channels. Both receive stereo.
+    pub fn theater(devices: &[Device], tv: &Device) -> Option<Self> {
+        if !tv.is_theater_tv() { return None; }
+        let group = &tv.record.speaker_group;
+        let mut members = devices.iter().filter(|d| {
+            d.is_homepod() && d.record.speaker_group.eq_ignore_ascii_case(group)
+                && d.record.speaker_member.is_some_and(|n| n > 0)
+        });
+        let (mut a, mut b) = (members.next()?, members.next()?);
+        if members.next().is_some() || a.record.speaker_member == b.record.speaker_member
+            || a.record.device_id.is_empty() || b.record.device_id.is_empty()
+            || a.record.device_id.eq_ignore_ascii_case(&b.record.device_id)
+            || a.ip().is_none() || b.ip().is_none() || a.ip() == b.ip() {
+            return None;
+        }
+        if a.record.speaker_member > b.record.speaker_member { std::mem::swap(&mut a, &mut b); }
+        Some(Self { group: group.clone(), left: a.clone(), right: b.clone() })
+    }
+
     pub fn resolve(devices: &[Device], selected: &Device) -> Option<Self> {
         let group = selected.tight_sync_id();
         if group.is_empty() || selected.record.device_id.is_empty() {
@@ -148,6 +168,7 @@ impl StereoPair {
 type Sockets = Arc<Mutex<Vec<TcpStream>>>;
 
 pub struct Session {
+    pub(crate) display: Option<crate::room::Display>,
     clients: Vec<Client>,
     options: SessionOptions,
     socket: Sockets,
@@ -159,13 +180,13 @@ pub struct Session {
 
 impl Session {
     pub fn connect(device: &Device, pin: &str, options: SessionOptions) -> Result<Self, SessionError> {
-        Self::connect_member(device, pin, options, None)
+        Self::connect_member(device, pin, options, None, None)
     }
 
     pub fn connect_pair(pair: &StereoPair, pin: &str, options: SessionOptions) -> Result<Self, SessionError> {
         let route = pair.right.route();
         route.hap_pairing().and_then(|_| profile::preflight(&route, &options.profile, &options.fallback)).map_err(|e| member_failed(&pair.right, e))?;
-        Self::assemble_pair(pair, options, |device, options, leader| Self::connect_member(device, pin, options.clone(), leader))
+        Self::assemble_pair(pair, options, |device, options, leader| Self::connect_member(device, pin, options.clone(), leader, None))
     }
 
     fn assemble_pair(
@@ -198,7 +219,7 @@ impl Session {
         Ok(session)
     }
 
-    fn connect_member(device: &Device, pin: &str, options: SessionOptions, leader: Option<&Client>) -> Result<Self, SessionError> {
+    fn connect_member(device: &Device, pin: &str, options: SessionOptions, leader: Option<&Client>, display_group: Option<&str>) -> Result<Self, SessionError> {
         if Instant::now().checked_add(options.connection_timeout).is_none()
             || Instant::now().checked_add(options.shutdown_timeout).is_none()
             || options.connection_timeout.is_zero()
@@ -226,6 +247,9 @@ impl Session {
         let socket = Sockets::default();
         let guard = Deadline::new(socket.clone(), options.connection_timeout, options.cancellation.clone());
         let mut client = Client::new();
+        if let Some(group) = display_group {
+            client.set_display_group(group);
+        }
         client.set_startup_volume(options.volume_db);
         if let Some(store) = &options.credentials {
             client.set_credential_store(store.clone());
@@ -289,7 +313,15 @@ impl Session {
         };
         options.profile = effective;
         let events = vec![SessionEvent::Connected, SessionEvent::Profile(selection)];
-        Ok(Self { clients: vec![client], options, socket, events, selection: Some(selection), realtime, armed: false })
+        Ok(Self { display: None, clients: vec![client], options, socket, events, selection: Some(selection), realtime, armed: false })
+    }
+
+    pub(crate) fn display_session(tv: &crate::room::Display) -> Result<Self, SessionError> {
+        Self::connect_member(&tv.device, &tv.pin, tv.options.clone(), None, Some(&tv.group))
+    }
+
+    pub(crate) fn primary(&mut self) -> &mut Client {
+        &mut self.clients[0]
     }
 
     pub fn realtime_output(&self) -> Option<OutputFormat> {
@@ -393,6 +425,9 @@ impl Session {
         let clients = connected(&mut self.clients)?;
         if !clients.iter().all(Client::has_buffered) {
             return Err(SessionError::UnsupportedProfile);
+        }
+        if clients[0].room_start.is_some() && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none() {
+            feed.wait_for_audio(&|| cancellation.is_cancelled() || interrupted())?;
         }
         let guard = Deadline::new(self.socket.clone(), self.options.connection_timeout, cancellation.clone());
         for client in clients.iter_mut() {
@@ -656,6 +691,7 @@ mod tests {
         let (mut receiver, _) = listener.accept().unwrap();
         receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut session = Session {
+            display: None,
             clients: vec![Client::new()],
             options: SessionOptions::default(),
             socket: Arc::new(Mutex::new(vec![stream])),
@@ -699,6 +735,7 @@ mod tests {
         client.attach_realtime(stream);
         let options = SessionOptions { profile: SessionProfile::Realtime { sample_rate: 48000 }, ..Default::default() };
         let session = Session {
+            display: None,
             clients: vec![client],
             options,
             socket: Sockets::default(),
@@ -755,7 +792,7 @@ mod tests {
         Device { name: id.into(), host: id.into(), port: 7000, ipv4: None, ipv6: None, record, last_seen: 0 }
     }
 
-    fn member(ptp: Arc<crate::PtpClock>) -> (Client, FakeReceiver) {
+    fn member(ptp: Arc<crate::PtpClock>, reject_anchor: usize) -> (Client, FakeReceiver) {
         use std::io::{BufRead, Write};
         let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -765,6 +802,7 @@ mod tests {
             let mut writer = socket.try_clone().unwrap();
             let mut reader = std::io::BufReader::new(socket);
             let mut seen = Vec::new();
+            let mut anchors = 0;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -783,7 +821,13 @@ mod tests {
                 let mut body = vec![0; len];
                 std::io::Read::read_exact(&mut reader, &mut body).unwrap();
                 seen.push((line.split(' ').next().unwrap().to_string(), body));
-                let _ = writer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+                let mut reply = Vec::new();
+                if line.starts_with("SETRATEANCHORTIME ") { anchors += 1; }
+                if reject_anchor != 0 && anchors == reject_anchor && line.starts_with("SETRATEANCHORTIME ") {
+                    plist::to_writer_binary(&mut reply, &std::collections::BTreeMap::from([("status", -71976i64)])).unwrap();
+                }
+                let _ = write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let _ = writer.write_all(&reply);
             }
         });
         let rtsp = crate::rtsp::Client::from_stream("127.0.0.1", 7000, stream).unwrap();
@@ -821,11 +865,11 @@ mod tests {
             if device.record.device_id == "bb" {
                 (right.take().unwrap())()?;
             }
-            let (client, fake) = member(leader.and_then(Client::ptp_clock).unwrap_or_else(|| clock.clone()));
+            let (client, fake) = member(leader.and_then(Client::ptp_clock).unwrap_or_else(|| clock.clone()), 0);
             fakes.push(fake);
             let output = crate::profile::OutputProfile::of(&options.profile)?;
             let selection = Some(ProfileSelection { requested: output, effective: output, fallback: None });
-            Ok(Session { clients: vec![client], options: options.clone(), socket: Sockets::default(), events: Vec::new(), selection, realtime: None, armed: false })
+            Ok(Session { display: None, clients: vec![client], options: options.clone(), socket: Sockets::default(), events: Vec::new(), selection, realtime: None, armed: false })
         });
         (session, fakes)
     }
@@ -846,6 +890,39 @@ mod tests {
         let mut single = device("aa");
         single.record.tight_sync_id.clear();
         assert!(StereoPair::resolve(&devices, &single).is_none());
+    }
+
+    #[test]
+    fn room_fast_start_rearms_both_speakers_if_the_follower_rejects() {
+        if std::env::var_os("AP2_ANCHOR_LEAD_MS").is_some() { return; }
+        use crate::client::RoomStart::{Cold, Warm};
+        for (start, reject, expected, count) in [
+            (Cold, 0, 2500, 2), (Cold, 1, 12500, 2), (Cold, 2, 12500, 3),
+            (Warm, 0, 500, 1), (Warm, 1, 12500, 2),
+        ] {
+            let clock = Arc::new(crate::PtpClock::locked(0xfeed));
+            let (mut first, left) = member(clock.clone(), 0);
+            let (second, right) = member(clock.clone(), reject);
+            first.room_start = Some(start);
+            let mut clients = [first, second];
+            let local = crate::client::arm_buffered_synchronized(&mut clients).unwrap();
+            let remaining = local.saturating_duration_since(Instant::now()).as_millis();
+            assert!((expected / 2..=expected).contains(&remaining), "remaining {remaining} ms");
+            assert_eq!(clients[0].room_start, (reject == 0).then_some(Warm));
+            drop(clients);
+            let a = left.requests.join().unwrap();
+            let b = right.requests.join().unwrap();
+            assert_eq!(a, b, "both speakers must receive identical schedules");
+            let mut methods_expected = vec!["RECORD", "FLUSHBUFFERED"];
+            methods_expected.extend(std::iter::repeat_n("SETRATEANCHORTIME", count));
+            assert_eq!(methods(&a), methods_expected);
+            let seconds: Vec<_> = a[2..].iter().map(|(_, body)| {
+                let v: plist::Value = plist::from_bytes(body).unwrap();
+                v.as_dictionary().unwrap()["networkTimeSecs"].as_unsigned_integer().unwrap()
+            }).collect();
+            if start == Cold && reject != 1 { assert!(seconds[1] < seconds[0]); }
+            if reject != 0 { assert!(seconds[count-1] > seconds[count-2]); }
+        }
     }
 
     #[test]

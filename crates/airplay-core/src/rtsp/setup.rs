@@ -63,13 +63,36 @@ struct SetupBaseBody {
 }
 
 #[derive(Serialize, Clone)]
-struct TimingPeerInfo {
+pub(crate) struct TimingPeerInfo {
+    #[serde(rename = "DeviceType", skip_serializing_if = "Option::is_none")]
+    device_type: Option<i64>,
+    #[serde(rename = "ClockID", skip_serializing_if = "Option::is_none")]
+    clock_id: Option<i64>,
     #[serde(rename = "Addresses")]
     addresses: Vec<String>,
     #[serde(rename = "ID")]
     id: String,
     #[serde(rename = "SupportsClockPortMatchingOverride")]
     supports_clock_port_matching_override: bool,
+}
+
+impl TimingPeerInfo {
+    pub(crate) fn extended(id: &str, address: &str, clock: Option<u64>) -> Self {
+        Self {
+            id: id.into(),
+            addresses: vec![address.into()],
+            device_type: Some(0),
+            // Apple's binary plist encodes the full clock bit pattern as a signed integer.
+            clock_id: clock.map(|id| id as i64),
+            supports_clock_port_matching_override: false,
+        }
+    }
+}
+
+pub(crate) fn new_set_peers_x(sender: &TimingPeerInfo, receiver: &TimingPeerInfo) -> Result<Request> {
+    let mut req = Request::new(Method::SetPeersX, "/peer-list-changed");
+    req.set_body(marshal(&[sender, receiver])?);
+    Ok(req)
 }
 
 #[derive(Serialize)]
@@ -209,6 +232,24 @@ pub fn new_base_setup(
     timing_port: i64,
     local_addresses: &[String],
 ) -> Result<Request> {
+    base_setup_with_peer(url, mac, session_uuid, timing_protocol, timing_port, local_addresses, SessionPeers::default())
+}
+
+#[derive(Default)]
+pub(crate) struct SessionPeers<'a> {
+    pub sender: Option<&'a TimingPeerInfo>,
+    pub display_group: Option<&'a str>,
+}
+
+pub(crate) fn base_setup_with_peer(
+    url: &str,
+    mac: &str,
+    session_uuid: &str,
+    timing_protocol: &str,
+    timing_port: i64,
+    local_addresses: &[String],
+    peers: SessionPeers<'_>,
+) -> Result<Request> {
     let mut body = SetupBaseBody {
         device_id: mac.to_string(),
         mac_address: mac.to_string(),
@@ -221,7 +262,7 @@ pub fn new_base_setup(
         os_version: "16.5".to_string(),
         os_build_version: "20F66".to_string(),
         source_version: "690.7.1".to_string(),
-        group_uuid: None,
+        group_uuid: peers.display_group.map(str::to_owned),
         sender_supports_relay: false,
         stats_collection_enabled: false,
         timing_protocol: timing_protocol.to_string(),
@@ -245,11 +286,13 @@ pub fn new_base_setup(
         body.et = Some(0);
         body.ekey = Some(random_bytes(16));
         body.eiv = Some(random_bytes(16));
-        let peer = TimingPeerInfo {
+        let peer = peers.sender.cloned().unwrap_or_else(|| TimingPeerInfo {
+            device_type: None,
+            clock_id: None,
             addresses: local_addresses.to_vec(),
             id: session_uuid.to_string(),
             supports_clock_port_matching_override: true,
-        };
+        });
         body.timing_peer_info = Some(peer.clone());
         body.timing_peer_list = Some(vec![peer]);
     }

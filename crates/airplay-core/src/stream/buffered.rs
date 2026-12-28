@@ -51,6 +51,7 @@ pub struct BufferedStream {
     samples_per_frame: i32,
     sample_rate: i32,
     started: bool,
+    early_record: bool,
     pub sent: u64,
     pub dropped: u64,
     pub stalled: u64,
@@ -107,6 +108,7 @@ impl BufferedStream {
             samples_per_frame,
             sample_rate,
             started: false,
+            early_record: false,
             sent: 0,
             dropped: 0,
             stalled: 0,
@@ -130,9 +132,44 @@ impl BufferedStream {
     }
 
     pub fn set_clock(&mut self, seq: u32, rtp_timestamp: u32) {
-        self.seq = seq;
+        self.seq = seq & self.sequence_mask();
         self.rtp_timestamp = rtp_timestamp;
-        self.nonce_counter = 0;
+        // A clock change does not start a new stream or reset its packet counter.
+    }
+
+    pub(crate) fn enable_early_record(&mut self) {
+        self.early_record = true;
+    }
+
+    pub(crate) fn early_record(&self) -> bool {
+        self.early_record
+    }
+
+    fn sequence_mask(&self) -> u32 {
+        if self.early_record { 0x7F_FFFF } else { 0xFF_FFFF }
+    }
+
+    pub(crate) fn previous_seq(&self) -> u32 {
+        self.seq.wrapping_sub(1) & self.sequence_mask()
+    }
+
+    /// The empty prefix packet shares the first audio timestamp. Only its
+    /// packet counter advances; it consumes no samples or audio sequence.
+    pub(crate) fn prime(&mut self) -> Result<()> {
+        if self.nonce_counter != 0 {
+            return Ok(());
+        }
+        let framed = self.frame_packet(self.previous_seq(), self.rtp_timestamp, &[])?;
+        self.write_framed(&framed, &|| false)
+    }
+
+    pub(crate) fn start_with_timeout(&mut self, timeout: Duration) -> Result<()> {
+        let ip = self.receiver_addr.parse().context("invalid receiver IP")?;
+        let port = u16::try_from(self.data_port).context("invalid receiver data port")?;
+        let addr = std::net::SocketAddr::new(ip, port);
+        let conn = TcpStream::connect_timeout(&addr, timeout).with_context(|| format!("dial TCP {addr}"))?;
+        self.attach(conn);
+        Ok(())
     }
 
     pub fn start(&mut self) -> Result<()> {
@@ -141,13 +178,17 @@ impl BufferedStream {
         }
         let addr = format!("{}:{}", self.receiver_addr, self.data_port);
         let conn = TcpStream::connect(&addr).with_context(|| format!("dial TCP {addr}"))?;
+        self.attach(conn);
+        Ok(())
+    }
+
+    fn attach(&mut self, conn: TcpStream) {
+        log::debug!("BufferedStream: TCP connected to {}:{}", self.receiver_addr, self.data_port);
         // Nagle on: coalesce sub-MSS packet tails (matches the Go reference).
         let _ = conn.set_nodelay(false);
         conn.set_write_timeout(Some(WRITE_SLICE)).ok();
         self.conn = Some(conn);
         self.started = true;
-        log::debug!("BufferedStream: TCP connected to {addr}");
-        Ok(())
     }
 
     /// Advance the seq/rtp/nonce state and return the length-framed, AEAD-sealed
@@ -157,9 +198,13 @@ impl BufferedStream {
     pub fn build_framed(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
         let seq = self.seq;
         let ts = self.rtp_timestamp;
-        let nonce_counter = self.nonce_counter;
-        self.seq = (self.seq + 1) & 0xFF_FFFF;
+        self.seq = (self.seq + 1) & self.sequence_mask();
         self.rtp_timestamp = self.rtp_timestamp.wrapping_add(self.samples_per_frame as u32);
+        self.frame_packet(seq, ts, payload)
+    }
+
+    fn frame_packet(&mut self, seq: u32, ts: u32, payload: &[u8]) -> Result<Vec<u8>> {
+        let nonce_counter = self.nonce_counter;
         self.nonce_counter += 1;
 
         let packet = if let Some(ref iv) = self.aes_iv {
@@ -192,6 +237,13 @@ impl BufferedStream {
             }
         };
 
+        self.write_framed(&framed, cancelled)?;
+        self.sent += 1;
+        log::debug!("BufferedStream: wrote frame seq={} ts={} nc={} payload={} bytes", self.previous_seq(), self.rtp_timestamp.wrapping_sub(self.samples_per_frame as u32), self.nonce_counter - 1, payload.len());
+        Ok(())
+    }
+
+    fn write_framed(&mut self, framed: &[u8], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let conn = self.conn.as_mut().ok_or_else(|| anyhow!("buffered stream not started"))?;
         let (mut offset, mut progress) = (0, Instant::now());
         while offset < framed.len() {
@@ -218,8 +270,6 @@ impl BufferedStream {
                 }
             }
         }
-        self.sent += 1;
-        log::debug!("BufferedStream: wrote frame seq={} ts={} nc={} payload={} bytes", self.seq.wrapping_sub(1), self.rtp_timestamp.wrapping_sub(self.samples_per_frame as u32), self.nonce_counter - 1, payload.len());
         Ok(())
     }
 
@@ -251,6 +301,7 @@ struct QueueState {
 }
 
 struct QueueShared {
+    playout: std::sync::OnceLock<Instant>,
     state: Mutex<QueueState>,
     ready: Condvar,
     capacity: usize,
@@ -278,7 +329,7 @@ pub struct BufferedFeed(Arc<QueueShared>);
 pub fn buffered_queue(sample_rate: u32) -> (BufferedProducer, BufferedFeed) {
     let frames = (READ_AHEAD.as_millis() as usize * sample_rate as usize / 1000).max(FRAME_CHANNELS);
     let capacity = (frames * FRAME_CHANNELS).min(QUEUED_AUDIO_CAP / size_of::<f32>());
-    let shared = Arc::new(QueueShared { state: Mutex::default(), ready: Condvar::new(), capacity });
+    let shared = Arc::new(QueueShared { playout: Default::default(), state: Mutex::default(), ready: Condvar::new(), capacity });
     (BufferedProducer(shared.clone()), BufferedFeed(shared))
 }
 
@@ -323,6 +374,28 @@ impl Drop for BufferedProducer {
 }
 
 impl BufferedFeed {
+    // A short room anchor must not start counting down while the decoder
+    // is still opening the source. Leave the first samples for the writer.
+    pub(crate) fn wait_for_audio(&self, cancelled: &dyn Fn() -> bool) -> Result<(), SessionError> {
+        let mut state = self.0.state.lock().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while state.samples.is_empty() && !state.finished {
+            if let Some(error) = &state.closed { return Err(error.clone()); }
+            if cancelled() { return Err(SessionError::Cancelled); }
+            if Instant::now() >= end { return Err(SessionError::Timeout); }
+            state = self.0.ready.wait_timeout(state, Duration::from_millis(5)).unwrap().0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn anchor(&self) -> Option<Instant> {
+        self.0.playout.get().copied()
+    }
+
+    pub(crate) fn mark_playout(&self, anchor: Instant) {
+        let _ = self.0.playout.set(anchor);
+    }
+
     pub fn progress(&self) -> BufferedProgress {
         self.0.state.lock().unwrap().progress
     }
@@ -489,6 +562,17 @@ mod tests {
     const KEY: [u8; 32] = [9; 32];
     const RATE_FRAMES: u64 = 96_000;
 
+    #[test]
+    fn room_readiness_is_cancellable_and_keeps_first_samples() {
+        let (producer, feed) = buffered_queue(48000);
+        assert_eq!(feed.wait_for_audio(&|| true), Err(SessionError::Cancelled));
+        producer.push(&[0.5, -0.5]).unwrap();
+        feed.wait_for_audio(&|| false).unwrap();
+        assert_eq!(feed.next(1, &|| false).unwrap().unwrap(), [0.5, -0.5]);
+        producer.finish();
+        feed.wait_for_audio(&|| false).unwrap();
+    }
+
     fn receiver() -> (TcpListener, BufferedStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port() as i64;
@@ -553,6 +637,26 @@ mod tests {
 
     fn floats(ints: &[i32]) -> Vec<f32> {
         ints.iter().map(|&v| v as f32 / 8_388_608.0).collect()
+    }
+
+    #[test]
+    fn primer_preserves_first_audio_timestamp_and_wraps_at_23_bits() {
+        let (listener, mut stream) = receiver();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        stream.enable_early_record();
+        stream.set_clock(0, 123);
+        stream.prime().unwrap();
+        stream.prime().unwrap();
+        assert_eq!(stream.sent, 0);
+        assert_eq!(read_packet(&mut peer), Some((0x7F_FFFF, 123, vec![])));
+        stream.write_frame(&[9], false).unwrap();
+        assert_eq!(read_packet(&mut peer), Some((0, 123, vec![9])));
+        assert_eq!(stream.nonce_counter, 2);
+        stream.set_clock(0x7F_FFFF, 475);
+        stream.write_frame(&[8], false).unwrap();
+        assert_eq!(stream.seq(), 0);
+        assert_eq!(stream.nonce_counter, 3);
     }
 
     #[test]

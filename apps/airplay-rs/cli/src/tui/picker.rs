@@ -127,6 +127,7 @@ fn title(row: &Row) -> String {
     match row.members.as_slice() {
         [l, r] if name(l) != name(r) => format!("{} + {} (stereo)", name(l), name(r)),
         [l, _] => format!("{} (stereo)", name(l)),
+        [d] if d.is_theater_tv() => format!("{} (Apple TV + HomePods)", name(d)),
         [d, ..] => format!("{} ({})", name(d), d.record.device_id),
         [] => String::new(),
     }
@@ -177,7 +178,7 @@ impl Picker {
     fn rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = Vec::new();
         for d in &self.devices {
-            let row = match StereoPair::resolve(&self.devices, d) {
+            let row = match StereoPair::resolve(&self.devices, d).filter(|_| !d.is_theater_tv()) {
                 Some(pair) => Row { key: format!("stereo:{}", pair.group), members: vec![pair.left, pair.right] },
                 None => Row { key: key_of(d), members: vec![d.clone()] },
             };
@@ -395,7 +396,8 @@ impl Picker {
         for row in &rows {
             let focused = Some(&row.key) == self.focus.as_ref();
             let marks = format!("{}{} ", if focused { "▸" } else { " " }, if Some(&row.key) == self.chosen.as_ref() { "✓" } else { " " });
-            let stereo = if row.members.len() == 2 { "stereo · " } else { "" };
+            let theater = StereoPair::theater(&self.devices, &row.members[0]);
+            let stereo = if theater.is_some() { "room · " } else if row.members.len() == 2 { "stereo · " } else { "" };
             let style = if focused { p.focus().add_modifier(Modifier::BOLD) } else { Style::default() };
             let heads: Vec<String> = row.members.iter().map(|d| format!("{} · {} · {}", name(d), d.record.device_id, d.record.model)).collect();
             lines.push(Line::styled(format!("{marks}{stereo}{}", heads.join(" + ")), style));
@@ -405,7 +407,12 @@ impl Picker {
                 .zip(if row.members.len() == 2 { ["L ", "R "] } else { ["", ""] })
                 .map(|(d, side)| format!("{side}{} {}", if self.online.contains(&key_of(d)) { "online" } else { "unavailable" }, self.pairing(d)))
                 .collect();
-            lines.push(Line::styled(format!("    {} · {}", states.join(" · "), profiles(&row.members)), p.muted()));
+            let output = match theater {
+                Some(pair) => format!("{} + {} · {}", name(&pair.left), name(&pair.right), profiles(&[pair.left, pair.right])),
+                None if row.members[0].is_theater_tv() => "Waiting for both HomePods".into(),
+                None => profiles(&row.members),
+            };
+            lines.push(Line::styled(format!("    {} · {}", states.join(" · "), output), p.muted()));
         }
         lines.extend([Line::raw(""), Line::styled(self.status.clone(), p.warm())]);
         let block = Block::bordered().border_type(BorderType::Double).title(" Receivers ").title_bottom(" ↑↓ move  Enter select  p pair  f forget  r refresh  Esc close ");

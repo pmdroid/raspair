@@ -168,6 +168,8 @@ impl Cli<'_> {
                         "auth": auth_label(&d.route().auth),
                         "paired": self.saved(&d.record.device_id).map(method_label),
                         "buffered": d.supports_buffered_audio(),
+                        "homepods": airplay_core::StereoPair::theater(&devices, d)
+                            .map(|pair| [pair.left.record.device_id, pair.right.record.device_id]),
                         "stereo_pair": (!d.record.tight_sync_id.is_empty()).then_some(&d.record.tight_sync_id),
                     })
                 })
@@ -181,7 +183,9 @@ impl Cli<'_> {
         for d in &devices {
             let paired = if self.saved(&d.record.device_id).is_some() { " paired" } else { "" };
             let buf = if d.supports_buffered_audio() { " buffered" } else { "" };
-            let stereo = if d.record.tight_sync_id.is_empty() {
+            let stereo = if let Some(pair) = airplay_core::StereoPair::theater(&devices, d) {
+                format!(" [room: {} + {}]", clean(&pair.left.name), clean(&pair.right.name))
+            } else if d.record.tight_sync_id.is_empty() {
                 String::new()
             } else {
                 format!(" [pair:{:.8}]", d.record.tight_sync_id)

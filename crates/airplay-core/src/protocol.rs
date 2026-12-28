@@ -132,6 +132,9 @@ pub struct TxtRecord {
     pub device_id: String,
     pub features: FeatureFlags,
     pub group_id: String,
+    pub speaker_group: String,
+    pub speaker_group_type: Option<u32>,
+    pub speaker_member: Option<u32>,
     pub is_group_leader: bool,
     pub parent_group_id: String,
     pub tight_sync_id: String,
@@ -281,6 +284,11 @@ pub fn parse_txt_record(txt: &[String]) -> TxtRecord {
         }
         r.features = FeatureFlags(features);
     }
+    // The active AirPlay group changes during playback. The parent speaker
+    // group remains stable when another app takes over the room.
+    r.speaker_group = map.get("psgid").cloned().unwrap_or_default();
+    r.speaker_group_type = map.get("psgtp").and_then(|v| v.parse().ok());
+    r.speaker_member = map.get("pgmid").and_then(|v| v.parse().ok());
     if let Some(v) = map.get("gid") {
         r.group_id = v.clone();
     }
