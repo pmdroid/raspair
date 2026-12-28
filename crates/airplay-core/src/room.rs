@@ -1,5 +1,7 @@
 //! A room plays through two HomePods. Its Apple TV joins separately for
 //! Now Playing and remote events, without owning speaker volume or timing.
+mod foreground;
+
 use crate::audio::{EntryId, Queue};
 use crate::media_remote as mr;
 use crate::player::{Command, PlayerState, PlayerStatus, OUTPUT_RATE};
@@ -31,6 +33,7 @@ impl Display {
         let cancel = &self.options.cancellation;
         // A HomePod SETUP can reset an existing TV session. Wait for speaker
         // frames to be submitted before trying to join, including on retry.
+        let mut screen = foreground::Foreground::default();
         for attempt in 0..2 {
             while !cancel.is_cancelled() && status().position.submitted_frames == 0 {
                 std::thread::sleep(Duration::from_millis(25));
@@ -38,7 +41,8 @@ impl Display {
             if cancel.is_cancelled() {
                 return;
             }
-            if let Err(error) = self.present(queue, &status, &command) {
+            if let Err(error) = self.present(queue, &status, &command, &mut screen) {
+                screen.cancel();
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -65,6 +69,7 @@ impl Display {
         queue: &Queue,
         status: &impl Fn() -> PlayerStatus,
         command: &impl Fn(Command),
+        screen: &mut foreground::Foreground,
     ) -> anyhow::Result<()> {
         let mut tv = Session::display_session(self)?;
         let mut last = None;
@@ -75,6 +80,7 @@ impl Display {
             let current = status();
             let playing = matches!(current.state, PlayerState::Playing);
             let held = matches!(current.state, PlayerState::Held { .. });
+            screen.poll(playing);
             if playing || held {
                 if let Some(id) = current.position.entry {
                     // A seek while paused changes the position without starting
@@ -89,6 +95,7 @@ impl Display {
                             &current,
                             last.map(|(entry, _, _)| entry) != Some(id),
                         )?;
+                        screen.start(&self.device, playing);
                         last = Some(key);
                     }
                 }

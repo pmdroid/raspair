@@ -99,6 +99,40 @@ with a multi-track queue. If the display disconnects, the player retries once
 while speaker playback continues. Check the debug log for
 `Apple TV display connected`. This is experimental and needs testing on tvOS.
 
+#### Automatically open Now Playing on the room TV
+
+This optional trial sends remote presses through [pyatv](https://pyatv.dev/).
+Install its CLI on the sender, ensure `atvremote` is on PATH, and pair
+Companion once as the user who runs the player. This pairing is separate from
+AirPlay. Use the Apple TV device ID from `airplay discover` if names collide.
+
+```sh
+pipx install 'pyatv>=0.18.0'
+atvremote --name "Entertainment Room" --protocol companion pair
+export AP2_TV_NOW_PLAYING=1
+airplay play song.flac --device "Entertainment Room" --codec alac --debug
+```
+
+Start with Control Center closed. Once the TV accepts the first playing
+metadata, the player opens Control Center, presses Up, moves Left five times
+to reach the leftmost tab, then presses Down and Select. Watch the first run.
+This assumes Now Playing is leftmost and focus starts on the tabs or the first
+row. The player cannot see the screen. If focus differs, Select may activate
+a different control. To match your layout, set the exact presses you use
+**after** opening Control Center, for example
+
+```sh
+export AP2_TV_NOW_PLAYING=left,left,down,select
+```
+
+The sequence accepts up to eleven directions and a final `select`. The same
+setting works in the terminal picker. The player attempts navigation once per
+room session, skips repeats on track changes and resumes, and stops the helper
+on pause, disconnect, shutdown or timeout. Use `unset AP2_TV_NOW_PLAYING` to
+disable it. A successful debug log confirms the presses were sent. If pairing
+fails, run `atvremote --name "Entertainment Room" --protocol companion control_center`
+on its own to check the remote connection.
+
 ### Standalone Apple TV or HomePod trial
 
 Use a standalone receiver with buffered audio and PTP support. For the first
