@@ -176,6 +176,7 @@ pub struct Client {
     streamer: Option<RealtimeStream>,
     buffered: Option<BufferedStream>,
     buffered_id: i64,
+    trial_alac: bool,
     timing: Option<TimingServer>,
     ptp: Option<Arc<PtpClock>>,
     events: Option<EventChannel>,
@@ -216,6 +217,7 @@ impl Client {
             streamer: None,
             buffered: None,
             buffered_id: 0,
+            trial_alac: std::env::var("AP2_ALAC_PRIMER").as_deref() == Ok("1"),
             timing: None,
             ptp: None,
             events: None,
@@ -915,6 +917,16 @@ impl Client {
         let base_seq = control_streamer.seq();
         let base_rtp = control_streamer.rtp_timestamp();
 
+        let early_record = self.trial_alac
+            && stream_type == StreamType::Buffered
+            && codec == AudioCodec::Alac
+            && audio_format == setup::AUDIO_FORMAT_ALAC_48000_24_2
+            && !self.group_mode
+            && dev.tight_sync_id().is_empty();
+        if early_record {
+            self.record_before_setup(&addr)?;
+        }
+
         let stream_req = setup::new_stream_setup(
             &self.rtsp_path,
             &self.shk,
@@ -965,20 +977,23 @@ impl Client {
                 BufferedStream::new(&self.shk, &addr, data_port, control_port, sample_rate, spf, ssrc)
             };
             buffered.set_clock(base_seq as u32, base_rtp);
-            self.buffered = Some(buffered);
-
-            // Real senders send SETPEERS between the stream SETUP and RECORD;
-            // without it the receiver may refuse the PTP timing group.
-            let mut peers = vec![addr.clone()];
-            if !self.local_ip.is_empty() {
-                peers.push(self.local_ip.clone());
-            }
-            match setup::new_set_peers(&self.rtsp_path, &peers) {
-                Ok(req) => {
-                    let _ = self.rtsp_mut().do_request(req);
+            if early_record {
+                buffered.enable_early_record();
+                let timeout = self.remaining(Duration::from_secs(4))?;
+                buffered.start_with_timeout(timeout).context("connect ALAC data port before anchor")?;
+            } else {
+                let mut peers = vec![addr.clone()];
+                if !self.local_ip.is_empty() {
+                    peers.push(self.local_ip.clone());
                 }
-                Err(e) => log::warn!("SETPEERS build failed (continuing): {e}"),
+                match setup::new_set_peers(&self.rtsp_path, &peers) {
+                    Ok(req) => {
+                        let _ = self.rtsp_mut().do_request(req);
+                    }
+                    Err(e) => log::warn!("SETPEERS build failed (continuing): {e}"),
+                }
             }
+            self.buffered = Some(buffered);
         } else {
             control_streamer.start(data_port, control_port).context("start stream")?;
             self.streamer = Some(control_streamer);
@@ -1040,7 +1055,24 @@ impl Client {
         }
     }
 
-    /// RECORD / FLUSHBUFFERED / SETRATEANCHORTIME to arm buffered playback at
+    fn record_before_setup(&mut self, receiver: &str) -> Result<()> {
+        log::info!("buffered ALAC trial: RECORD before stream SETUP for {receiver}");
+        let mut record = setup::new_record(&self.rtsp_path);
+        record.set_header("Range", "npt=0-");
+        record.set_header("RTP-Info", "seq=0;rtptime=0");
+        record.set_header("X-Apple-ProtocolVersion", "1");
+        expect_ok(self.rtsp_mut().do_request(record)?).context("pre-stream RECORD")?;
+
+        let peers = [self.local_ip.clone(), receiver.to_owned()];
+        let req = setup::new_set_peers("/peer-list-changed", &peers)?;
+        let resp = self.rtsp_mut().do_request(req).context("pre-stream SETPEERS")?;
+        if resp.status_code != 200 {
+            log::warn!("SETPEERS returned {} (continuing)", resp.status_code);
+        }
+        Ok(())
+    }
+
+    /// Arm buffered playback at
     /// the PTP anchor.
     fn start_buffered_playback(&mut self, seq: u32, rtp_time: u32, shared_anchor: Option<PtpAnchor>) -> Result<()> {
         let anchor_lead = duration_env("AP2_ANCHOR_LEAD_MS", DEFAULT_ANCHOR_LEAD_MS);
@@ -1083,32 +1115,12 @@ impl Client {
             fixed_shared
         );
 
-        let record = setup::new_record_buffered(&self.rtsp_path, self.buffered_id, seq, rtp_time)?;
-        let record_resp = self.rtsp_mut().do_request(record).context("record buffered")?;
-        if record_resp.status_code != 200 {
-            bail!("record buffered returned {}", record_resp.status_code);
-        }
-
-        // FLUSHBUFFERED: stereo followers can reject briefly while tight-sync
-        // settles — retry like ESP (up to 5 × 400 ms).
-        let flush_until = (seq.wrapping_sub(1)) & 0xFF_FFFF;
-        let mut flush_ok = false;
-        for attempt in 1..=5 {
-            let flush =
-                setup::new_flush_buffered(&self.rtsp_path, 0, rtp_time, flush_until, rtp_time)?;
-            let flush_resp = self.rtsp_mut().do_request(flush).context("flush buffered")?;
-            if flush_resp.status_code == 200 {
-                flush_ok = true;
-                break;
-            }
-            log::warn!(
-                "FLUSHBUFFERED returned {} attempt {attempt}/5",
-                flush_resp.status_code
-            );
-            self.wait(Duration::from_millis(400))?;
-        }
-        if !flush_ok {
-            bail!("flush buffered rejected after retries");
+        if let Some(stream) = self.buffered.as_mut().filter(|s| s.early_record()) {
+            anyhow::ensure!(anchor.timeline_id != 0, "ALAC trial requires a locked PTP grandmaster");
+            stream.prime().context("send ALAC primer")?;
+            log::debug!("buffered ALAC trial: primed seq={} rtpTime={rtp_time}", stream.previous_seq());
+        } else {
+            self.record_and_flush(seq, rtp_time)?;
         }
 
         let mut last_status = 0i64;
@@ -1142,6 +1154,37 @@ impl Client {
             self.wait(Duration::from_secs(1))?;
         }
         bail!("set rate anchor time rejected with status {last_status}")
+    }
+
+    fn record_and_flush(&mut self, seq: u32, rtp_time: u32) -> Result<()> {
+        let record = setup::new_record_buffered(&self.rtsp_path, self.buffered_id, seq, rtp_time)?;
+        let record_resp = self.rtsp_mut().do_request(record).context("record buffered")?;
+        if record_resp.status_code != 200 {
+            bail!("record buffered returned {}", record_resp.status_code);
+        }
+
+        // FLUSHBUFFERED: stereo followers can reject briefly while tight-sync
+        // settles — retry like ESP (up to 5 × 400 ms).
+        let flush_until = seq.wrapping_sub(1) & 0xFF_FFFF;
+        let mut flush_ok = false;
+        for attempt in 1..=5 {
+            let flush =
+                setup::new_flush_buffered(&self.rtsp_path, 0, rtp_time, flush_until, rtp_time)?;
+            let flush_resp = self.rtsp_mut().do_request(flush).context("flush buffered")?;
+            if flush_resp.status_code == 200 {
+                flush_ok = true;
+                break;
+            }
+            log::warn!(
+                "FLUSHBUFFERED returned {} attempt {attempt}/5",
+                flush_resp.status_code
+            );
+            self.wait(Duration::from_millis(400))?;
+        }
+        if !flush_ok {
+            bail!("flush buffered rejected after retries");
+        }
+        Ok(())
     }
 
     /// Stream realtime PCM at wall-clock pace with periodic sync + feedback.
@@ -1218,9 +1261,9 @@ impl Client {
         if self.rtsp.is_none() {
             bail!("not connected");
         }
-        let (seq, rtp) = self.buffered.as_ref().map(|b| (b.seq(), b.rtp_timestamp())).ok_or_else(|| anyhow!("buffered stream not set up"))?;
+        let (previous, rtp) = self.buffered.as_ref().map(|b| (b.previous_seq(), b.rtp_timestamp())).ok_or_else(|| anyhow!("buffered stream not set up"))?;
         let path = self.rtsp_path.clone();
-        let flush = setup::new_flush_buffered(&path, 0, rtp, seq.wrapping_sub(1) & 0xFF_FFFF, rtp)?;
+        let flush = setup::new_flush_buffered(&path, 0, rtp, previous, rtp)?;
         let resp = self.rtsp_mut().do_request(flush).context("flush buffered")?;
         if resp.status_code != 200 {
             bail!("flush buffered returned {}", resp.status_code);
@@ -1264,7 +1307,7 @@ impl Client {
         ptp.anchor_after(lead)
     }
 
-    /// Arm RECORD / FLUSHBUFFERED / SETRATEANCHORTIME for continuous live frames.
+    /// Arm continuous live playback with SETRATEANCHORTIME.
     /// Call once after `setup_buffered`, then feed with [`Client::write_buffered_frame`].
     pub fn begin_buffered_playback(&mut self) -> Result<()> {
         let (seq, rtp) = {
@@ -1987,6 +2030,91 @@ mod tests {
     /// exercise the subprocess oracle path against the repository's captured M2
     /// test vector. This is a lightweight integration check: it proves we can
     /// spawn the helper, pass hex, and receive/validate a 164-byte FPLY M3.
+    #[test]
+    fn standalone_alac_records_before_setup_and_primes_before_anchor() {
+        use std::net::{Ipv4Addr, TcpListener};
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = data.local_addr().unwrap().port();
+        let socket = TcpStream::connect(control.local_addr().unwrap()).unwrap();
+        let timeout = Some(Duration::from_secs(3));
+        socket.set_read_timeout(timeout).unwrap();
+        let (peer, _) = control.accept().unwrap();
+        peer.set_read_timeout(timeout).unwrap();
+        let receiver = std::thread::spawn(move || {
+            let mut reader = BufReader::new(peer);
+            let mut audio = None;
+            for expected in ["POST", "SETUP", "RECORD", "SETPEERS", "SETUP", "SET_PARAMETER", "SETRATEANCHORTIME"] {
+                let mut headers = String::new();
+                while reader.read_line(&mut headers).unwrap() > 2 {}
+                assert_eq!(headers.split_whitespace().next(), Some(expected));
+                let len = headers.lines().find_map(|line| line.strip_prefix("Content-Length: "))
+                    .map(|v| v.parse().unwrap()).unwrap_or(0);
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let mut reply = Vec::new();
+                let mut status = 200;
+                match expected {
+                    "POST" => status = 400, // no optional attestation on the test receiver
+                    "SETUP" => {
+                        let request: plist::Dictionary = plist::from_bytes(&body).unwrap();
+                        let response = if let Some(streams) = request.get("streams") {
+                            let stream = streams.as_array().unwrap()[0].as_dictionary().unwrap();
+                            assert_eq!(stream["audioFormat"].as_unsigned_integer(), Some(0x200000));
+                            assert_eq!(stream["type"].as_unsigned_integer(), Some(103));
+                            serde_json::json!({"streams":[{"type":103, "streamID":1, "dataPort":port}]})
+                        } else {
+                            serde_json::json!({"eventPort":0})
+                        };
+                        plist::to_writer_binary(&mut reply, &response).unwrap();
+                    }
+                    "RECORD" => {
+                        assert!(headers.contains("RTP-Info: seq=0;rtptime=0"));
+                        assert!(body.is_empty());
+                    }
+                    "SETPEERS" => {
+                        assert!(headers.starts_with("SETPEERS /peer-list-changed "));
+                        assert_eq!(plist::from_bytes::<Vec<String>>(&body).unwrap(), ["127.0.0.2", "127.0.0.1"]);
+                    }
+                    "SET_PARAMETER" => {
+                        data.set_nonblocking(true).unwrap();
+                        let (conn, _) = data.accept().expect("data socket already connected");
+                        conn.set_nonblocking(false).unwrap();
+                        conn.set_read_timeout(timeout).unwrap();
+                        audio = Some(conn);
+                    }
+                    "SETRATEANCHORTIME" => {
+                        let anchor: serde_json::Value = plist::from_bytes(&body).unwrap();
+                        assert_eq!(anchor["networkTimeTimelineID"], 42);
+                        let mut primer = [0; 38];
+                        audio.as_mut().unwrap().read_exact(&mut primer).unwrap();
+                        assert_eq!(&primer[..2], &[0, 38]);
+                        assert_eq!(&primer[10..14], &0x15000000u32.to_be_bytes());
+                        assert_eq!(u32::from_be_bytes(primer[6..10].try_into().unwrap()), anchor["rtpTime"]);
+                    }
+                    _ => {}
+                }
+                let out = reader.get_mut();
+                write!(out, "RTSP/1.0 {status} OK\r\nContent-Length: {}\r\n\r\n", reply.len()).unwrap();
+                out.write_all(&reply).unwrap();
+            }
+        });
+        let mut client = Client::new();
+        client.trial_alac = true;
+        client.device = Some(Device {
+            name: "TV".into(), host: "localhost".into(), port: 7000,
+            ipv4: Some(Ipv4Addr::LOCALHOST), ipv6: None, last_seen: 0,
+            record: crate::protocol::TxtRecord { model: "AppleTV14,1".into(), ..Default::default() },
+        });
+        client.local_ip = "127.0.0.2".into();
+        client.rtsp_path = "rtsp://127.0.0.1/1".into();
+        client.rtsp = Some(RtspClient::from_stream("127.0.0.1", 7000, socket).unwrap());
+        client.set_ptp_clock(Arc::new(PtpClock::locked(42)));
+        client.setup_buffered(&BufferedAudioFormat::alac_48000_24_stereo()).unwrap();
+        client.begin_buffered_playback().unwrap();
+        receiver.join().unwrap();
+    }
+
     #[test]
     fn fairplay_helper_computes_m3_from_captured_m2() {
         let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

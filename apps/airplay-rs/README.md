@@ -30,7 +30,7 @@ apps/airplay-rs/
 **Audio streams**
 - Realtime (type 96, NTP-timed): UDP audio + per-second sync packets, a local
   timing responder, `/feedback` keepalive. 16-bit PCM.
-- Buffered (type 103, PTP-timed): TCP framed audio, a software PTP grandmaster
+- Buffered (type 103, PTP-timed): TCP framed audio, a software PTP clock
   (UDP 319/320), SETPEERS + RECORD + FLUSHBUFFERED + SETRATEANCHORTIME anchor
   handshake. Lossy AAC-LC and **lossless** 24-bit PCM (LE/BE) and ALAC.
 
@@ -53,7 +53,7 @@ cargo build --release        # binary at target/release/airplay
 airplay discover
 
 # pair an Apple TV (enter the on-screen PIN); HomePods need no pairing
-airplay pair --device "Entertainment Room" --pin 1234
+airplay pair --device "Entertainment Room"
 
 # play files and folders as strict buffered PCM 24-bit/48 kHz; explicit files
 # keep argument order, folders play in natural order (--recursive for subfolders)
@@ -76,13 +76,40 @@ Codecs: `pcm`, `pcm-be`, `alac` (legacy `--format pcm24-48|pcm24-48be|alac48000-
 is accepted). Exit status: 2 pairing required, 3 unsupported profile, 64 invalid
 invocation, 130 cancelled with Ctrl-C, 1 playback failure.
 
+### Standalone Apple TV or HomePod trial
+
+Use a standalone receiver with buffered audio and PTP support. For the first
+Apple TV test, select the TV's HDMI audio output. A TV distributing audio to
+HomePods is a separate home-theater group configuration.
+
+Build with `cargo build --release -p airplay-cli` at the repository root.
+Run both commands as the same user with access to UDP 319/320. Substitute the
+discovered receiver name and a local audio file.
+
+```sh
+target/release/airplay pair --device "Living Room"
+AP2_ALAC_PRIMER=1 AP2_ANCHOR_LEAD_MS=2000 AP2_SEND_LEAD_MS=2000 \
+  target/release/airplay play song.flac --device "Living Room" --codec alac --debug
+```
+
+The trial sends RECORD and SETPEERS before type 103 stream SETUP, opens TCP,
+waits for a PTP timeline, then sends an empty packet before SETRATEANCHORTIME.
+It uses 23-bit sequences and skips the startup FLUSHBUFFERED. Look for
+`buffered ALAC trial` in the log. Verify audible playback, since an accepted
+anchor alone cannot confirm that audio rendered. Repeat without
+`AP2_ALAC_PRIMER=1` to compare startup with the same timing settings.
+
+The switch applies only to buffered 48 kHz/24-bit ALAC outside group mode
+on devices without a tight-sync ID. Other formats and stereo pairs retain
+their existing startup sequence.
+
 ### Notes
 
 - **Buffered mode binds privileged PTP ports 319/320** — run under `sudo` (or
   grant the capability), same as the Go/C references. Realtime mode does not.
 - **ffmpeg** is required for non-WAV input and for AAC encoding.
-- Tunables: `AP2_ANCHOR_LEAD_MS` (default 4000), `AP2_SEND_LEAD_MS` (default
-  4000), `AIRPLAY_CONFIG_DIR` (default `~/.airplay`).
+- Tunables: `AP2_ANCHOR_LEAD_MS` (default 12500), `AP2_SEND_LEAD_MS` (default
+  12500), `AIRPLAY_CONFIG_DIR` (default `~/.airplay`).
 
 ## Library usage
 
