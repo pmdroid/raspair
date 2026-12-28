@@ -99,6 +99,22 @@ with a multi-track queue. If the display disconnects, the player retries once
 while speaker playback continues. Check the debug log for
 `Apple TV display connected`. This is experimental and needs testing on tvOS.
 
+#### Room startup timing
+
+Room playback keeps the 1.5 second speaker settling interval. After both
+HomePods finish RECORD and FLUSHBUFFERED, the player schedules the first
+sample 5 seconds ahead on their shared PTP clock. If either returns a
+nonzero anchor status, the player reschedules **both** 12.5 seconds ahead
+before sending audio and keeps the longer lead for the session. Discovery,
+pairing and clock acquisition take additional time. Use `--debug` to see
+device lookup, track scanning, receiver setup and the selected lead.
+
+If a speaker accepts the shorter schedule but stays silent, set
+`AP2_ANCHOR_LEAD_MS=12500 AP2_SEND_LEAD_MS=12500` to restore the original
+startup path. Explicit anchor overrides bypass automatic retry at the longer
+lead. Standalone devices and directly selected stereo pairs keep their
+existing timing.
+
 #### Automatically open Now Playing on the room TV
 
 This optional trial sends remote presses through [pyatv](https://pyatv.dev/).

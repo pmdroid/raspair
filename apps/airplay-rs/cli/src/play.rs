@@ -291,6 +291,7 @@ where
             return out.fail(code_of(&e), &format!("{}: {e}; pass --fallback with another lossless codec to allow a different format", endpoint.name));
         }
     }
+    let scanning = std::time::Instant::now();
     let scanned = match scan(&args.paths, &ScanOptions { recursive: args.recursive, ..ScanOptions::default() }, &Cancellation::default()) {
         Ok(report) => report,
         Err(e) => return out.fail(USAGE, &e.to_string()),
@@ -317,6 +318,8 @@ where
     out.emit(json!({"event": "receiver", "id": id, "name": device.name, "stereo": pair}), Some(text));
     out.emit(json!({"event": "queue", "paths": queue.entries().iter().map(|e| &e.path).collect::<Vec<_>>()}), Some(format!("Queue: {} track(s)", queue.len())));
 
+    log::debug!("Track scan and queue setup: {} ms", scanning.elapsed().as_millis());
+    let connecting = std::time::Instant::now();
     let player = Player::play(queue.clone(), connect(device, devices, options));
     let (mut reported, mut ticks, mut stopping) = (false, 0u32, false);
     loop {
@@ -327,6 +330,7 @@ where
         let finished = player.is_finished();
         let status = player.status();
         if let Some(selection) = status.profile.filter(|_| !reported) {
+            log::debug!("Receiver connection and setup: {} ms", connecting.elapsed().as_millis());
             reported = true;
             report_profile(out, &selection);
         }
@@ -375,7 +379,9 @@ pub fn run(input: &[String]) -> i32 {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let tty = stdout.is_terminal();
     let mut out = Out { out: &mut stdout, err: &mut stderr, json: args.json, tty, inline: false };
+    let discovery_start = std::time::Instant::now();
     let found = FileStore::open_default().map_err(anyhow::Error::from).and_then(|store| Ok((store, discovery::load_or_discover("", Duration::from_secs(5), auth::CACHE_AGE)?)));
+    log::debug!("Device lookup: {} ms", discovery_start.elapsed().as_millis());
     let (store, devices) = match found {
         Ok(found) => found,
         Err(e) => return out.fail(FAILED, &format!("{e:#}")),

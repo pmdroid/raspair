@@ -789,7 +789,7 @@ mod tests {
         Device { name: id.into(), host: id.into(), port: 7000, ipv4: None, ipv6: None, record, last_seen: 0 }
     }
 
-    fn member(ptp: Arc<crate::PtpClock>) -> (Client, FakeReceiver) {
+    fn member(ptp: Arc<crate::PtpClock>, mut reject_first_anchor: bool) -> (Client, FakeReceiver) {
         use std::io::{BufRead, Write};
         let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -817,7 +817,13 @@ mod tests {
                 let mut body = vec![0; len];
                 std::io::Read::read_exact(&mut reader, &mut body).unwrap();
                 seen.push((line.split(' ').next().unwrap().to_string(), body));
-                let _ = writer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+                let mut reply = Vec::new();
+                if reject_first_anchor && line.starts_with("SETRATEANCHORTIME ") {
+                    reject_first_anchor = false;
+                    plist::to_writer_binary(&mut reply, &std::collections::BTreeMap::from([("status", -71976i64)])).unwrap();
+                }
+                let _ = write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n", reply.len());
+                let _ = writer.write_all(&reply);
             }
         });
         let rtsp = crate::rtsp::Client::from_stream("127.0.0.1", 7000, stream).unwrap();
@@ -855,7 +861,7 @@ mod tests {
             if device.record.device_id == "bb" {
                 (right.take().unwrap())()?;
             }
-            let (client, fake) = member(leader.and_then(Client::ptp_clock).unwrap_or_else(|| clock.clone()));
+            let (client, fake) = member(leader.and_then(Client::ptp_clock).unwrap_or_else(|| clock.clone()), false);
             fakes.push(fake);
             let output = crate::profile::OutputProfile::of(&options.profile)?;
             let selection = Some(ProfileSelection { requested: output, effective: output, fallback: None });
@@ -880,6 +886,33 @@ mod tests {
         let mut single = device("aa");
         single.record.tight_sync_id.clear();
         assert!(StereoPair::resolve(&devices, &single).is_none());
+    }
+
+    #[test]
+    fn room_fast_start_rearms_both_speakers_if_the_follower_rejects() {
+        if std::env::var_os("AP2_ANCHOR_LEAD_MS").is_some() { return; }
+        for reject in [false, true] {
+            let clock = Arc::new(crate::PtpClock::locked(0xfeed));
+            let (mut first, left) = member(clock.clone(), false);
+            let (second, right) = member(clock.clone(), reject);
+            first.fast_room_start = true;
+            let mut clients = [first, second];
+            let start = crate::client::arm_buffered_synchronized(&mut clients).unwrap();
+            let remaining = start.saturating_duration_since(Instant::now()).as_millis();
+            let expected = if reject { 12_500 } else { 5_000 };
+            assert!((expected - 1_000..=expected).contains(&remaining), "remaining {remaining} ms");
+            assert_eq!(clients[0].fast_room_start, !reject);
+            drop(clients);
+            let a = left.requests.join().unwrap();
+            let b = right.requests.join().unwrap();
+            assert_eq!(a, b, "both speakers must receive identical schedules");
+            let mut expected = vec!["RECORD", "FLUSHBUFFERED", "SETRATEANCHORTIME"];
+            if reject {
+                expected.push("SETRATEANCHORTIME");
+                assert_ne!(a[2].1, a[3].1);
+            }
+            assert_eq!(methods(&a), expected);
+        }
     }
 
     #[test]

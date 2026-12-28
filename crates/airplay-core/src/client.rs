@@ -153,6 +153,7 @@ fn expect_ok(resp: crate::rtsp::Response) -> Result<()> {
 /// ESP vinyl path uses 12.5 s so stereo followers have buffer headroom;
 /// 4 s is too short and often yields SETRATE status -71976 on the mate.
 const DEFAULT_ANCHOR_LEAD_MS: u64 = 12_500;
+const ROOM_LEAD_MS: u64 = 5_000;
 
 pub struct Client {
     device: Option<Device>,
@@ -187,6 +188,7 @@ pub struct Client {
     credentials: Option<Arc<dyn CredentialStore>>,
     password: Option<String>,
     pub(crate) member: Option<String>,
+    pub(crate) fast_room_start: bool,
     legacy: Option<AudioCodec>,
 }
 
@@ -231,6 +233,7 @@ impl Client {
             credentials: None,
             password: None,
             member: None,
+            fast_room_start: false,
             legacy: None,
         }
     }
@@ -1198,19 +1201,8 @@ impl Client {
                     }
                 }
             }
-            let rate = setup::new_set_rate_anchor_time(
-                &self.rtsp_path,
-                rtp_time,
-                anchor.timeline_id,
-                anchor.seconds,
-                anchor.fraction,
-            )?;
-            let rate_resp = self.rtsp_mut().do_request(rate).context("set rate anchor time")?;
-            if rate_resp.status_code != 200 {
-                bail!("set rate anchor time returned {}", rate_resp.status_code);
-            }
-            let (status, has_status) = setup::parse_status(&rate_resp)?;
-            if !has_status || status == 0 {
+            let status = self.send_rate(rtp_time, anchor)?;
+            if status == 0 {
                 log::debug!("SETRATEANCHORTIME accepted (attempt {attempt}, status={status})");
                 return Ok(());
             }
@@ -1219,6 +1211,21 @@ impl Client {
             self.wait(Duration::from_secs(1))?;
         }
         bail!("set rate anchor time rejected with status {last_status}")
+    }
+
+    fn send_rate(&mut self, rtp_time: u32, anchor: PtpAnchor) -> Result<i64> {
+        let rate = setup::new_set_rate_anchor_time(
+            &self.rtsp_path,
+            rtp_time,
+            anchor.timeline_id,
+            anchor.seconds,
+            anchor.fraction,
+        )?;
+        let rate_resp = self.rtsp_mut().do_request(rate).context("set rate anchor time")?;
+        if rate_resp.status_code != 200 {
+            bail!("set rate anchor time returned {}", rate_resp.status_code);
+        }
+        Ok(setup::parse_status(&rate_resp)?.0)
     }
 
     fn record_and_flush(&mut self, seq: u32, rtp_time: u32) -> Result<()> {
@@ -1657,6 +1664,42 @@ pub fn begin_live_buffered_synchronized(clients: &mut [Client]) -> Result<()> {
     arm_buffered_synchronized(clients).map(|_| ())
 }
 
+// Both speakers must accept the same anchor before the writer sends a frame.
+// Finish RECORD/FLUSH on both first so those round trips cannot eat the lead.
+fn arm_room(clients: &mut [Client], seq: u32, rtp: u32) -> Result<Instant> {
+    for client in clients.iter_mut() {
+        client.buffered.as_mut().unwrap().set_clock(seq, rtp);
+        client.tagged(|c| c.record_and_flush(seq, rtp))?;
+    }
+    let mut lead = Duration::from_millis(ROOM_LEAD_MS);
+    'schedule: loop {
+        let local = Instant::now() + lead;
+        let anchor = clients[0].ptp.as_ref().and_then(|clock| clock.anchor_after(lead))
+            .context("lost room PTP lock before playback")?;
+        for client in clients.iter_mut() {
+            for attempt in 1..=5 {
+                let status = client.tagged(|c| c.send_rate(rtp, anchor))?;
+                if status == 0 { break; }
+                if lead == Duration::from_millis(ROOM_LEAD_MS) {
+                    // Even if only the follower rejected the schedule, re-arm
+                    // both before streaming. Keep the conservative lead on seek.
+                    log::warn!("Room anchor rejected ({status}), retrying both HomePods at {DEFAULT_ANCHOR_LEAD_MS} ms");
+                    clients[0].fast_room_start = false;
+                    lead = Duration::from_millis(DEFAULT_ANCHOR_LEAD_MS);
+                    continue 'schedule;
+                }
+                if attempt == 5 {
+                    return client.tag(Err(anyhow!("set rate anchor time rejected with status {status}")));
+                }
+                client.wait(Duration::from_secs(1))?;
+            }
+        }
+        log::info!("Room playback scheduled: shared lead {} ms, starts in {} ms", lead.as_millis(),
+            local.saturating_duration_since(Instant::now()).as_millis());
+        return Ok(local);
+    }
+}
+
 pub(crate) fn arm_buffered_synchronized(clients: &mut [Client]) -> Result<Instant> {
     if clients.is_empty() {
         bail!("no clients");
@@ -1676,11 +1719,24 @@ pub(crate) fn arm_buffered_synchronized(clients: &mut [Client]) -> Result<Instan
             settle,
             clients.len()
         );
-        std::thread::sleep(settle);
+        clients[0].wait(settle)?;
     }
 
     let seq = clients[0].buffered.as_ref().unwrap().seq();
     let rtp_time = clients[0].buffered.as_ref().unwrap().rtp_timestamp();
+    if clients.len() == 2 && clients[0].fast_room_start
+        && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none()
+        && clients.iter().all(|c| !c.buffered.as_ref().unwrap().early_record())
+    {
+        if let Some(clock) = clients[0].ptp.as_ref() {
+            let end = Instant::now() + Duration::from_secs(8);
+            while !clock.ready() {
+                anyhow::ensure!(Instant::now() < end, "room PTP lock timed out");
+                clients[0].wait(Duration::from_millis(10))?;
+            }
+            return arm_room(clients, seq, rtp_time);
+        }
+    }
     let shared_anchor = clients[0].ptp_anchor_for_playback();
     let anchor_local = Instant::now() + duration_env("AP2_ANCHOR_LEAD_MS", DEFAULT_ANCHOR_LEAD_MS);
     if shared_anchor.is_none() {
@@ -1744,7 +1800,11 @@ pub(crate) fn stream_buffered_armed(
         samples_per_frame: b.samples_per_frame() as usize,
         interval: b.packet_interval(),
         anchor_local,
-        send_lead: buffered_send_lead(),
+        send_lead: if clients[0].fast_room_start && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none() {
+            duration_env("AP2_SEND_LEAD_MS", ROOM_LEAD_MS)
+        } else {
+            buffered_send_lead()
+        },
     };
     feed.mark_playout(anchor_local);
     let progress = writer.run_with(clients, feed, cancelled, interrupted, on_progress, control)?;

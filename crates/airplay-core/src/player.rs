@@ -725,6 +725,7 @@ pub fn connect_device(device: Device, devices: Vec<Device>, pin: String, options
             })?;
             log::info!("Room {}: audio on {} and {}", device.name, pair.left.name, pair.right.name);
             let mut session = Session::connect_pair(&pair, "", options.clone())?;
+            session.primary().fast_room_start = true;
             let group = session.primary().group_uuid().to_owned();
             session.display = Some(crate::room::Display::new(device, pin, options, group));
             return Ok(session);
