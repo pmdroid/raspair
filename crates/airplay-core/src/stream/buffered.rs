@@ -301,6 +301,7 @@ struct QueueState {
 }
 
 struct QueueShared {
+    playout: std::sync::OnceLock<Instant>,
     state: Mutex<QueueState>,
     ready: Condvar,
     capacity: usize,
@@ -328,7 +329,7 @@ pub struct BufferedFeed(Arc<QueueShared>);
 pub fn buffered_queue(sample_rate: u32) -> (BufferedProducer, BufferedFeed) {
     let frames = (READ_AHEAD.as_millis() as usize * sample_rate as usize / 1000).max(FRAME_CHANNELS);
     let capacity = (frames * FRAME_CHANNELS).min(QUEUED_AUDIO_CAP / size_of::<f32>());
-    let shared = Arc::new(QueueShared { state: Mutex::default(), ready: Condvar::new(), capacity });
+    let shared = Arc::new(QueueShared { playout: Default::default(), state: Mutex::default(), ready: Condvar::new(), capacity });
     (BufferedProducer(shared.clone()), BufferedFeed(shared))
 }
 
@@ -373,6 +374,14 @@ impl Drop for BufferedProducer {
 }
 
 impl BufferedFeed {
+    pub(crate) fn anchor(&self) -> Option<Instant> {
+        self.0.playout.get().copied()
+    }
+
+    pub(crate) fn mark_playout(&self, anchor: Instant) {
+        let _ = self.0.playout.set(anchor);
+    }
+
     pub fn progress(&self) -> BufferedProgress {
         self.0.state.lock().unwrap().progress
     }

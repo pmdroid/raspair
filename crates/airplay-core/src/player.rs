@@ -128,6 +128,7 @@ impl Control {
 }
 
 pub trait PlayerSink {
+    fn take_display(&mut self) -> Option<crate::room::Display> { None }
     fn stream(&mut self, feed: &BufferedFeed, control: &Control) -> Result<BufferedProgress, SessionError>;
     fn flush(&mut self) -> Result<(), SessionError>;
     fn set_volume(&mut self, db: f64) -> Result<(), SessionError>;
@@ -143,6 +144,7 @@ pub trait PlayerSink {
 }
 
 impl PlayerSink for Session {
+    fn take_display(&mut self) -> Option<crate::room::Display> { self.display.take() }
     fn stream(&mut self, feed: &BufferedFeed, control: &Control) -> Result<BufferedProgress, SessionError> {
         self.stream_buffered_controlled(feed, &|| control.interrupted(), &mut || control.take_volume())
     }
@@ -184,6 +186,28 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Shared {
+            status: PlayerStatus {
+                state: PlayerState::Connecting,
+                position: Position::default(),
+                volume: Volume { db: STARTUP_VOLUME_DB, muted: false },
+                profile: None,
+                levels: [0.0; 2],
+                dropped_events: 0,
+            },
+            events: VecDeque::from([PlayerEvent::State(PlayerState::Connecting)]),
+            starts: VecDeque::new(),
+            levels: VecDeque::new(),
+            lead_frames: 0,
+            popped: 0,
+            submitted: 0,
+            audible: 0,
+            last: [None; 2],
+            stop: None,
+        }
+    }
+
     fn emit(&mut self, event: PlayerEvent) {
         if self.events.len() == EVENT_CAPACITY {
             self.events.pop_front();
@@ -230,6 +254,18 @@ impl Shared {
         }
     }
 
+    // Submitted frames stop advancing during drain. Use the scheduled
+    // playout instant so the final track and short clips still become audible.
+    fn observe_at(&mut self, progress: BufferedProgress, anchor: Option<std::time::Instant>) {
+        let default = self.lead_frames;
+        if let Some(start) = anchor {
+            let played = (start.elapsed().as_secs_f64() * OUTPUT_RATE as f64) as u64;
+            self.lead_frames = progress.frames.saturating_sub(played);
+        }
+        self.observe(progress);
+        self.lead_frames = default;
+    }
+
     fn observe(&mut self, progress: BufferedProgress) {
         let submitted = progress.frames;
         let audible = submitted.saturating_sub(self.lead_frames);
@@ -274,7 +310,7 @@ pub struct Player {
     cancel: Cancellation,
     stopped: Arc<Mutex<bool>>,
     commands: SyncSender<(CommandId, Command)>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -284,34 +320,30 @@ impl Player {
         S: PlayerSink,
         C: FnOnce(&Cancellation) -> Result<S, SessionError> + Send + 'static,
     {
-        let shared = Arc::new(Mutex::new(Shared {
-            status: PlayerStatus {
-                state: PlayerState::Connecting,
-                position: Position::default(),
-                volume: Volume { db: STARTUP_VOLUME_DB, muted: false },
-                profile: None,
-                levels: [0.0; 2],
-                dropped_events: 0,
-            },
-            events: VecDeque::from([PlayerEvent::State(PlayerState::Connecting)]),
-            starts: VecDeque::new(),
-            levels: VecDeque::new(),
-            lead_frames: 0,
-            popped: 0,
-            submitted: 0,
-            audible: 0,
-            last: [None; 2],
-            stop: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new()));
         let cancel = Cancellation::default();
         let stopped = Arc::new(Mutex::new(false));
         let (commands, inbox) = sync_channel(COMMAND_CAPACITY);
         let (s, c, st) = (shared.clone(), cancel.clone(), stopped.clone());
+        let next_id = Arc::new(AtomicU64::new(1));
+        let remote_id = next_id.clone();
+        let tx = commands.clone();
         let worker = std::thread::spawn(move || {
+            let remote = |cmd| {
+                if cmd == Command::Stop {
+                    *st.lock().unwrap() = true;
+                    c.cancel();
+                } else {
+                    let id = CommandId(remote_id.fetch_add(1, Ordering::Relaxed));
+                    if tx.try_send((id, cmd)).is_err() {
+                        log::warn!("AirPlay remote command queue unavailable");
+                    }
+                }
+            };
             let mut inbox = inbox;
-            run(queue, connect, &s, &c, &st, &mut inbox)
+            run(queue, connect, &s, &c, &st, &mut inbox, remote)
         });
-        Self { shared, cancel, stopped, commands, next_id: AtomicU64::new(1), worker: Some(worker) }
+        Self { shared, cancel, stopped, commands, next_id, worker: Some(worker) }
     }
 
     pub fn send(&self, command: Command) -> Result<CommandId, CommandError> {
@@ -416,7 +448,7 @@ enum Outcome {
     Interrupted(CommandId, Command),
 }
 
-fn run<S, C>(queue: Queue, connect: C, shared: &Arc<Mutex<Shared>>, cancel: &Cancellation, stopped: &Mutex<bool>, inbox: &mut Inbox)
+fn run<S, C>(queue: Queue, connect: C, shared: &Arc<Mutex<Shared>>, cancel: &Cancellation, stopped: &Mutex<bool>, inbox: &mut Inbox, remote: impl Fn(Command) + Sync)
 where
     S: PlayerSink,
     C: FnOnce(&Cancellation) -> Result<S, SessionError> + Send,
@@ -435,7 +467,21 @@ where
             s.status.profile = sink.profile();
             s.status.volume.db = sink.startup_volume().clamp(MIN_VOLUME_DB, 0.0);
             drop(s);
-            drive(&mut sink, &queue, Cursor { at, offset: Duration::ZERO, held: false }, shared, cancel, inbox)
+            let display = sink.take_display();
+            let mut play = || drive(&mut sink, &queue, Cursor { at, offset: Duration::ZERO, held: false }, shared, cancel, inbox);
+            if let Some(tv) = display {
+                std::thread::scope(|scope| {
+                    let worker = scope.spawn(|| tv.run(&queue, || shared.lock().unwrap().status.clone(), &remote));
+                    let result = play();
+                    tv.options.cancellation.cancel();
+                    if worker.join().is_err() {
+                        log::warn!("Apple TV display worker stopped unexpectedly");
+                    }
+                    result
+                })
+            } else {
+                play()
+            }
         }
     };
     let mut s = shared.lock().unwrap();
@@ -510,6 +556,7 @@ fn play_epoch<S: PlayerSink>(sink: &mut S, queue: &Queue, cursor: &Cursor, share
         (streamed, polling.join().unwrap_or_default())
     });
     let progress = feed.progress();
+    let anchor = feed.anchor();
     drop(feed);
     let decoded = decoder.join().unwrap_or(Ok(()));
     let mut s = shared.lock().unwrap();
@@ -528,7 +575,7 @@ fn play_epoch<S: PlayerSink>(sink: &mut S, queue: &Queue, cursor: &Cursor, share
     }
     if let (Some((id, command)), false) = (interrupt, cancel.is_cancelled()) {
         if streamed.is_ok() || streamed == Err(SessionError::Cancelled) {
-            s.observe(progress);
+            s.observe_at(progress, anchor);
             return Outcome::Interrupted(id, command);
         }
     }
@@ -548,7 +595,7 @@ fn poll(queue: &Queue, cursor: &Cursor, shared: &Mutex<Shared>, feed: &BufferedF
     let (mut pending, mut interrupt) = (None, None);
     while !done.load(Ordering::SeqCst) {
         let mut s = shared.lock().unwrap();
-        s.observe(feed.progress());
+        s.observe_at(feed.progress(), feed.anchor());
         if control.volume.lock().unwrap().is_none() {
             if let Some(id) = pending.take() {
                 s.reply(id, CommandState::Completed);
@@ -665,6 +712,17 @@ fn decode_track(path: &std::path::Path, seek: Duration, producer: &BufferedProdu
 pub fn connect_device(device: Device, devices: Vec<Device>, pin: String, options: SessionOptions) -> impl FnOnce(&Cancellation) -> Result<Session, SessionError> + Send + 'static {
     move |cancel: &Cancellation| {
         let options = SessionOptions { cancellation: cancel.clone(), ..options };
+        if device.is_theater_tv() && !devices.is_empty() {
+            let pair = StereoPair::theater(&devices, &device).ok_or_else(|| {
+                log::warn!("{} needs two distinct online HomePods in its speaker group", device.name);
+                SessionError::ReceiverUnavailable
+            })?;
+            log::info!("Room {}: audio on {} and {}", device.name, pair.left.name, pair.right.name);
+            let mut session = Session::connect_pair(&pair, "", options.clone())?;
+            let group = session.primary().group_uuid().to_owned();
+            session.display = Some(crate::room::Display::new(device, pin, options, group));
+            return Ok(session);
+        }
         match StereoPair::resolve(&devices, &device) {
             Some(pair) => Session::connect_pair(&pair, &pin, options),
             None => Session::connect(&device, &pin, options),
@@ -681,4 +739,28 @@ pub fn discover_device(name: String, timeout: Duration, pin: String, options: Se
         let device = find_device(&devices, &name).cloned().ok_or(SessionError::ReceiverUnavailable)?;
         connect_device(device, devices, pin, options)(cancel)
     }
+}
+
+#[test]
+fn audible_position_advances_while_a_short_track_drains() {
+    use crate::audio::{Track, TrackMetadata};
+    use std::time::Instant;
+    let mut queue = Queue::new();
+    let entry = queue.append(vec![Track {
+        path: "short.wav".into(),
+        metadata: TrackMetadata {
+            title: "Short".into(), artist: None, album: None, duration: None, track: None,
+        },
+    }]).unwrap()[0];
+    let mut s = Shared::new();
+    s.begin_epoch();
+    s.lead_frames = 96000;
+    s.starts.push_back(Start { entry, frame: 0, offset: 0 });
+    let progress = BufferedProgress { frames: 4800, ..Default::default() };
+    s.observe_at(progress, Some(Instant::now() + Duration::from_secs(1)));
+    assert_eq!(s.status.state, PlayerState::Buffering);
+    s.observe_at(progress, Some(Instant::now() - Duration::from_millis(50)));
+    assert_eq!(s.status.state, PlayerState::Playing);
+    assert_eq!(s.status.position.entry, Some(entry));
+    assert!((2400..=4800).contains(&s.status.position.audible_frames));
 }

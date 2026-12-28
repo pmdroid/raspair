@@ -232,7 +232,13 @@ pub fn new_base_setup(
     timing_port: i64,
     local_addresses: &[String],
 ) -> Result<Request> {
-    base_setup_with_peer(url, mac, session_uuid, timing_protocol, timing_port, local_addresses, None)
+    base_setup_with_peer(url, mac, session_uuid, timing_protocol, timing_port, local_addresses, SessionPeers::default())
+}
+
+#[derive(Default)]
+pub(crate) struct SessionPeers<'a> {
+    pub sender: Option<&'a TimingPeerInfo>,
+    pub display_group: Option<&'a str>,
 }
 
 pub(crate) fn base_setup_with_peer(
@@ -242,7 +248,7 @@ pub(crate) fn base_setup_with_peer(
     timing_protocol: &str,
     timing_port: i64,
     local_addresses: &[String],
-    sender: Option<&TimingPeerInfo>,
+    peers: SessionPeers<'_>,
 ) -> Result<Request> {
     let mut body = SetupBaseBody {
         device_id: mac.to_string(),
@@ -256,7 +262,7 @@ pub(crate) fn base_setup_with_peer(
         os_version: "16.5".to_string(),
         os_build_version: "20F66".to_string(),
         source_version: "690.7.1".to_string(),
-        group_uuid: None,
+        group_uuid: peers.display_group.map(str::to_owned),
         sender_supports_relay: false,
         stats_collection_enabled: false,
         timing_protocol: timing_protocol.to_string(),
@@ -280,7 +286,7 @@ pub(crate) fn base_setup_with_peer(
         body.et = Some(0);
         body.ekey = Some(random_bytes(16));
         body.eiv = Some(random_bytes(16));
-        let peer = sender.cloned().unwrap_or_else(|| TimingPeerInfo {
+        let peer = peers.sender.cloned().unwrap_or_else(|| TimingPeerInfo {
             device_type: None,
             clock_id: None,
             addresses: local_addresses.to_vec(),

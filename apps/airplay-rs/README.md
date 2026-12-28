@@ -10,11 +10,9 @@ apps/airplay-rs/
 └── docs/   ENTERTAINMENT_GROUPS.md — reverse-engineering notes on home-theater group streaming
 ```
 
-> **Research note:** AirPlay 2 entertainment/home-theater groups (e.g. an Apple
-> TV with HomePod speakers) distribute audio over **SSM multicast + a shared
-> group key**, not the unicast fan-out this library does — which is why no OSS
-> sender can target a grouped Apple TV. Captured/decrypted findings and an
-> implementation plan are in [`docs/ENTERTAINMENT_GROUPS.md`](docs/ENTERTAINMENT_GROUPS.md).
+The [home theater trial](#home-theater-trial) sends audio directly to the two
+HomePods. See [entertainment groups](docs/ENTERTAINMENT_GROUPS.md) for research
+on the separate Apple TV multicast path.
 
 ## What's implemented
 
@@ -75,6 +73,31 @@ airplay play song.flac --device "Living Room" --no-stereo
 Codecs: `pcm`, `pcm-be`, `alac` (legacy `--format pcm24-48|pcm24-48be|alac48000-24`
 is accepted). Exit status: 2 pairing required, 3 unsupported profile, 64 invalid
 invocation, 130 cancelled with Ctrl-C, 1 playback failure.
+
+### Home theater trial
+
+Configure the HomePod stereo pair as the Apple TV's default output. Run discovery
+with all three devices awake on the same network. Look for the TV row marked
+`[room: …]` with both speaker names. Choose that row in the terminal picker or run
+
+```sh
+airplay discover
+airplay pair --device "Entertainment Room"
+airplay play song.flac --device "Entertainment Room" --codec alac --debug
+```
+
+Pair once with the TV's PIN. Substitute the TV device ID if names collide.
+The player checks for two distinct reachable HomePods in the TV's advertised
+speaker group. An incomplete group fails before playback. Use `--no-stereo`
+to target the selected device alone.
+
+The speakers receive synchronized buffered audio. A separate silent session
+opens on the TV after audio submission and leaves TV volume alone. The TV
+receives track tags, elapsed time and embedded JPEG artwork or a nearby
+`cover.jpg` or `folder.jpg` up to 1 MiB. Try play/pause, seek and previous/next
+with a multi-track queue. If the display disconnects, the player retries once
+while speaker playback continues. Check the debug log for
+`Apple TV display connected`. This is experimental and needs testing on tvOS.
 
 ### Standalone Apple TV or HomePod trial
 

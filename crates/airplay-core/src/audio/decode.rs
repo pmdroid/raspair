@@ -330,3 +330,31 @@ pub fn decode_audio_file(path: &str, target_sample_rate: i32, target_channels: i
 
     Ok((samples, target_sample_rate, target_channels))
 }
+
+/// Read only the current track's picture, keeping large artwork out of Queue.
+pub(crate) fn cover(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use symphonia::core::meta::StandardVisualKey;
+    const LIMIT: usize = 1024 * 1024;
+    let jpeg = |b: &[u8]| b.len() <= LIMIT && b.starts_with(&[0xff, 0xd8]) && b.ends_with(&[0xff, 0xd9]);
+    if let Ok(mut reader) = AudioReader::open(path) {
+        let mut meta = reader.format.metadata();
+        if let Some(rev) = meta.skip_to_latest() {
+            let pictures = rev.media.visuals.iter().chain(rev.per_track.iter().flat_map(|t| t.metadata.visuals.iter()));
+            if let Some(art) = pictures.filter(|v| jpeg(&v.data)).min_by_key(|v| v.usage != Some(StandardVisualKey::FrontCover)) {
+                return Some(art.data.to_vec());
+            }
+        }
+    }
+    let folder = path.parent()?;
+    for name in ["cover.jpg", "folder.jpg", "Cover.jpg", "Folder.jpg", "cover.jpeg"] {
+        let file = folder.join(name);
+        if !file.is_file() { continue; }
+        let Ok(file) = File::open(file) else { continue };
+        let mut data = Vec::new();
+        if file.take(LIMIT as u64 + 1).read_to_end(&mut data).is_ok() && jpeg(&data) {
+            return Some(data);
+        }
+    }
+    None
+}

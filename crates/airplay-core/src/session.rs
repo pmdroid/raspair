@@ -128,6 +128,26 @@ pub struct StereoPair {
 }
 
 impl StereoPair {
+    /// Resolve the selected TV to its two actual audio endpoints. Member
+    /// numbers identify speakers, not left/right channels. Both receive stereo.
+    pub fn theater(devices: &[Device], tv: &Device) -> Option<Self> {
+        if !tv.is_theater_tv() { return None; }
+        let group = &tv.record.speaker_group;
+        let mut members = devices.iter().filter(|d| {
+            d.is_homepod() && d.record.speaker_group.eq_ignore_ascii_case(group)
+                && d.record.speaker_member.is_some_and(|n| n > 0)
+        });
+        let (mut a, mut b) = (members.next()?, members.next()?);
+        if members.next().is_some() || a.record.speaker_member == b.record.speaker_member
+            || a.record.device_id.is_empty() || b.record.device_id.is_empty()
+            || a.record.device_id.eq_ignore_ascii_case(&b.record.device_id)
+            || a.ip().is_none() || b.ip().is_none() || a.ip() == b.ip() {
+            return None;
+        }
+        if a.record.speaker_member > b.record.speaker_member { std::mem::swap(&mut a, &mut b); }
+        Some(Self { group: group.clone(), left: a.clone(), right: b.clone() })
+    }
+
     pub fn resolve(devices: &[Device], selected: &Device) -> Option<Self> {
         let group = selected.tight_sync_id();
         if group.is_empty() || selected.record.device_id.is_empty() {
@@ -148,6 +168,7 @@ impl StereoPair {
 type Sockets = Arc<Mutex<Vec<TcpStream>>>;
 
 pub struct Session {
+    pub(crate) display: Option<crate::room::Display>,
     clients: Vec<Client>,
     options: SessionOptions,
     socket: Sockets,
@@ -159,13 +180,13 @@ pub struct Session {
 
 impl Session {
     pub fn connect(device: &Device, pin: &str, options: SessionOptions) -> Result<Self, SessionError> {
-        Self::connect_member(device, pin, options, None)
+        Self::connect_member(device, pin, options, None, None)
     }
 
     pub fn connect_pair(pair: &StereoPair, pin: &str, options: SessionOptions) -> Result<Self, SessionError> {
         let route = pair.right.route();
         route.hap_pairing().and_then(|_| profile::preflight(&route, &options.profile, &options.fallback)).map_err(|e| member_failed(&pair.right, e))?;
-        Self::assemble_pair(pair, options, |device, options, leader| Self::connect_member(device, pin, options.clone(), leader))
+        Self::assemble_pair(pair, options, |device, options, leader| Self::connect_member(device, pin, options.clone(), leader, None))
     }
 
     fn assemble_pair(
@@ -198,7 +219,7 @@ impl Session {
         Ok(session)
     }
 
-    fn connect_member(device: &Device, pin: &str, options: SessionOptions, leader: Option<&Client>) -> Result<Self, SessionError> {
+    fn connect_member(device: &Device, pin: &str, options: SessionOptions, leader: Option<&Client>, display_group: Option<&str>) -> Result<Self, SessionError> {
         if Instant::now().checked_add(options.connection_timeout).is_none()
             || Instant::now().checked_add(options.shutdown_timeout).is_none()
             || options.connection_timeout.is_zero()
@@ -226,6 +247,9 @@ impl Session {
         let socket = Sockets::default();
         let guard = Deadline::new(socket.clone(), options.connection_timeout, options.cancellation.clone());
         let mut client = Client::new();
+        if let Some(group) = display_group {
+            client.set_display_group(group);
+        }
         client.set_startup_volume(options.volume_db);
         if let Some(store) = &options.credentials {
             client.set_credential_store(store.clone());
@@ -289,7 +313,15 @@ impl Session {
         };
         options.profile = effective;
         let events = vec![SessionEvent::Connected, SessionEvent::Profile(selection)];
-        Ok(Self { clients: vec![client], options, socket, events, selection: Some(selection), realtime, armed: false })
+        Ok(Self { display: None, clients: vec![client], options, socket, events, selection: Some(selection), realtime, armed: false })
+    }
+
+    pub(crate) fn display_session(tv: &crate::room::Display) -> Result<Self, SessionError> {
+        Self::connect_member(&tv.device, &tv.pin, tv.options.clone(), None, Some(&tv.group))
+    }
+
+    pub(crate) fn primary(&mut self) -> &mut Client {
+        &mut self.clients[0]
     }
 
     pub fn realtime_output(&self) -> Option<OutputFormat> {
@@ -656,6 +688,7 @@ mod tests {
         let (mut receiver, _) = listener.accept().unwrap();
         receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut session = Session {
+            display: None,
             clients: vec![Client::new()],
             options: SessionOptions::default(),
             socket: Arc::new(Mutex::new(vec![stream])),
@@ -699,6 +732,7 @@ mod tests {
         client.attach_realtime(stream);
         let options = SessionOptions { profile: SessionProfile::Realtime { sample_rate: 48000 }, ..Default::default() };
         let session = Session {
+            display: None,
             clients: vec![client],
             options,
             socket: Sockets::default(),
@@ -825,7 +859,7 @@ mod tests {
             fakes.push(fake);
             let output = crate::profile::OutputProfile::of(&options.profile)?;
             let selection = Some(ProfileSelection { requested: output, effective: output, fallback: None });
-            Ok(Session { clients: vec![client], options: options.clone(), socket: Sockets::default(), events: Vec::new(), selection, realtime: None, armed: false })
+            Ok(Session { display: None, clients: vec![client], options: options.clone(), socket: Sockets::default(), events: Vec::new(), selection, realtime: None, armed: false })
         });
         (session, fakes)
     }

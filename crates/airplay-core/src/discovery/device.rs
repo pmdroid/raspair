@@ -31,6 +31,10 @@ impl Device {
     pub fn is_apple_tv(&self) -> bool {
         self.record.is_apple_tv()
     }
+    pub fn is_theater_tv(&self) -> bool {
+        self.is_apple_tv() && !self.record.speaker_group.is_empty()
+            && self.record.speaker_group_type == Some(1) && self.record.speaker_member == Some(0)
+    }
     pub fn is_homepod(&self) -> bool {
         self.record.is_homepod()
     }
