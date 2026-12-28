@@ -101,13 +101,18 @@ while speaker playback continues. Check the debug log for
 
 #### Room startup timing
 
-Room playback keeps the 1.5 second speaker settling interval. After both
-HomePods finish RECORD and FLUSHBUFFERED, the player schedules the first
-sample 5 seconds ahead on their shared PTP clock. If either returns a
-nonzero anchor status, the player reschedules **both** 12.5 seconds ahead
-before sending audio and keeps the longer lead for the session. Discovery,
-pairing and clock acquisition take additional time. Use `--debug` to see
-device lookup, track scanning, receiver setup and the selected lead.
+Following [Music Assistant's buffered group approach](https://github.com/music-assistant/server/blob/dev/music_assistant/providers/airplay/constants.py#L203-L229),
+the room player waits for decoded audio and PTP readiness instead of sleeping
+1.5 seconds. On a fresh connection, it asks both speakers to accept a start
+9 seconds ahead, then immediately replaces that schedule with one 2.5 seconds
+ahead. It sends no audio between those commands. Seek and resume reuse the
+connection with a 500 ms lead. Discovery, setup and clock acquisition take
+additional time.
+
+If either speaker returns a nonzero scheduling status or the final
+acknowledgements leave less than 250 ms, both speakers get a new shared
+12.5 second lead before audio starts. Later restarts keep conservative timing.
+Use `--debug` to see device lookup, scanning, setup and the selected lead.
 
 If a speaker accepts the shorter schedule but stays silent, set
 `AP2_ANCHOR_LEAD_MS=12500 AP2_SEND_LEAD_MS=12500` to restore the original

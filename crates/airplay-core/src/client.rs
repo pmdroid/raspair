@@ -153,7 +153,15 @@ fn expect_ok(resp: crate::rtsp::Response) -> Result<()> {
 /// ESP vinyl path uses 12.5 s so stereo followers have buffer headroom;
 /// 4 s is too short and often yields SETRATE status -71976 on the mate.
 const DEFAULT_ANCHOR_LEAD_MS: u64 = 12_500;
-const ROOM_LEAD_MS: u64 = 5_000;
+const ROOM_SEAT_MS: u64 = 9_000;
+const ROOM_COLD_MS: u64 = 2_500;
+const ROOM_WARM_MS: u64 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomStart {
+    Cold,
+    Warm,
+}
 
 pub struct Client {
     device: Option<Device>,
@@ -188,7 +196,7 @@ pub struct Client {
     credentials: Option<Arc<dyn CredentialStore>>,
     password: Option<String>,
     pub(crate) member: Option<String>,
-    pub(crate) fast_room_start: bool,
+    pub(crate) room_start: Option<RoomStart>,
     legacy: Option<AudioCodec>,
 }
 
@@ -233,7 +241,7 @@ impl Client {
             credentials: None,
             password: None,
             member: None,
-            fast_room_start: false,
+            room_start: None,
             legacy: None,
         }
     }
@@ -1664,15 +1672,20 @@ pub fn begin_live_buffered_synchronized(clients: &mut [Client]) -> Result<()> {
     arm_buffered_synchronized(clients).map(|_| ())
 }
 
-// Both speakers must accept the same anchor before the writer sends a frame.
-// Finish RECORD/FLUSH on both first so those round trips cannot eat the lead.
-fn arm_room(clients: &mut [Client], seq: u32, rtp: u32) -> Result<Instant> {
+// Music Assistant's buffered group strategy: establish the timeline far in
+// the future, then advance it while no audio has left the sender. A warm
+// restart has a shared timeline already. Only the final anchor drives pacing.
+fn arm_room(clients: &mut [Client], seq: u32, rtp: u32, start: RoomStart) -> Result<Instant> {
     for client in clients.iter_mut() {
         client.buffered.as_mut().unwrap().set_clock(seq, rtp);
         client.tagged(|c| c.record_and_flush(seq, rtp))?;
     }
-    let mut lead = Duration::from_millis(ROOM_LEAD_MS);
+    let mut lead_ms = match start {
+        RoomStart::Cold => ROOM_SEAT_MS,
+        RoomStart::Warm => ROOM_WARM_MS,
+    };
     'schedule: loop {
+        let lead = Duration::from_millis(lead_ms);
         let local = Instant::now() + lead;
         let anchor = clients[0].ptp.as_ref().and_then(|clock| clock.anchor_after(lead))
             .context("lost room PTP lock before playback")?;
@@ -1680,12 +1693,10 @@ fn arm_room(clients: &mut [Client], seq: u32, rtp: u32) -> Result<Instant> {
             for attempt in 1..=5 {
                 let status = client.tagged(|c| c.send_rate(rtp, anchor))?;
                 if status == 0 { break; }
-                if lead == Duration::from_millis(ROOM_LEAD_MS) {
-                    // Even if only the follower rejected the schedule, re-arm
-                    // both before streaming. Keep the conservative lead on seek.
+                if lead_ms != DEFAULT_ANCHOR_LEAD_MS {
                     log::warn!("Room anchor rejected ({status}), retrying both HomePods at {DEFAULT_ANCHOR_LEAD_MS} ms");
-                    clients[0].fast_room_start = false;
-                    lead = Duration::from_millis(DEFAULT_ANCHOR_LEAD_MS);
+                    clients[0].room_start = None;
+                    lead_ms = DEFAULT_ANCHOR_LEAD_MS;
                     continue 'schedule;
                 }
                 if attempt == 5 {
@@ -1694,8 +1705,22 @@ fn arm_room(clients: &mut [Client], seq: u32, rtp: u32) -> Result<Instant> {
                 client.wait(Duration::from_secs(1))?;
             }
         }
-        log::info!("Room playback scheduled: shared lead {} ms, starts in {} ms", lead.as_millis(),
-            local.saturating_duration_since(Instant::now()).as_millis());
+        if lead_ms == ROOM_SEAT_MS {
+            lead_ms = ROOM_COLD_MS;
+            continue;
+        }
+        let remaining = local.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(250) {
+            anyhow::ensure!(lead_ms != DEFAULT_ANCHOR_LEAD_MS, "room start deadline missed");
+            log::warn!("Room anchor accepted too late, rescheduling both speakers");
+            clients[0].room_start = None;
+            lead_ms = DEFAULT_ANCHOR_LEAD_MS;
+            continue;
+        }
+        if lead_ms != DEFAULT_ANCHOR_LEAD_MS {
+            clients[0].room_start = Some(RoomStart::Warm);
+        }
+        log::info!("Room playback scheduled: shared lead {lead_ms} ms, starts in {} ms", remaining.as_millis());
         return Ok(local);
     }
 }
@@ -1710,10 +1735,15 @@ pub(crate) fn arm_buffered_synchronized(clients: &mut [Client]) -> Result<Instan
         }
     }
 
+    let room = clients[0].room_start.filter(|_| {
+        clients.len() == 2 && clients[0].ptp.is_some()
+            && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none()
+            && clients.iter().all(|c| !c.buffered.as_ref().unwrap().early_record())
+    });
     // ESP multi-room: settle after SETUP before RECORD/SETRATE so tight-sync
     // members join the timing group (PAIR_SETTLE_MS = 1500).
     if clients.len() > 1 {
-        let settle = duration_env("AP2_PAIR_SETTLE_MS", 1500);
+        let settle = duration_env("AP2_PAIR_SETTLE_MS", if room.is_some() { 0 } else { 1500 });
         log::info!(
             "stereo/multi: settling {:?} before shared SETRATEANCHORTIME (n={})",
             settle,
@@ -1724,18 +1754,14 @@ pub(crate) fn arm_buffered_synchronized(clients: &mut [Client]) -> Result<Instan
 
     let seq = clients[0].buffered.as_ref().unwrap().seq();
     let rtp_time = clients[0].buffered.as_ref().unwrap().rtp_timestamp();
-    if clients.len() == 2 && clients[0].fast_room_start
-        && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none()
-        && clients.iter().all(|c| !c.buffered.as_ref().unwrap().early_record())
-    {
-        if let Some(clock) = clients[0].ptp.as_ref() {
-            let end = Instant::now() + Duration::from_secs(8);
-            while !clock.ready() {
-                anyhow::ensure!(Instant::now() < end, "room PTP lock timed out");
-                clients[0].wait(Duration::from_millis(10))?;
-            }
-            return arm_room(clients, seq, rtp_time);
+    if let Some(start) = room {
+        let clock = clients[0].ptp.as_ref().unwrap();
+        let end = Instant::now() + Duration::from_secs(8);
+        while !clock.ready() {
+            anyhow::ensure!(Instant::now() < end, "room PTP lock timed out");
+            clients[0].wait(Duration::from_millis(10))?;
         }
+        return arm_room(clients, seq, rtp_time, start);
     }
     let shared_anchor = clients[0].ptp_anchor_for_playback();
     let anchor_local = Instant::now() + duration_env("AP2_ANCHOR_LEAD_MS", DEFAULT_ANCHOR_LEAD_MS);
@@ -1800,8 +1826,8 @@ pub(crate) fn stream_buffered_armed(
         samples_per_frame: b.samples_per_frame() as usize,
         interval: b.packet_interval(),
         anchor_local,
-        send_lead: if clients[0].fast_room_start && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none() {
-            duration_env("AP2_SEND_LEAD_MS", ROOM_LEAD_MS)
+        send_lead: if clients[0].room_start.is_some() && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none() {
+            duration_env("AP2_SEND_LEAD_MS", ROOM_COLD_MS)
         } else {
             buffered_send_lead()
         },

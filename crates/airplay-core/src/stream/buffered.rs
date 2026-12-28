@@ -374,6 +374,20 @@ impl Drop for BufferedProducer {
 }
 
 impl BufferedFeed {
+    // A short room anchor must not start counting down while the decoder
+    // is still opening the source. Leave the first samples for the writer.
+    pub(crate) fn wait_for_audio(&self, cancelled: &dyn Fn() -> bool) -> Result<(), SessionError> {
+        let mut state = self.0.state.lock().unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while state.samples.is_empty() && !state.finished {
+            if let Some(error) = &state.closed { return Err(error.clone()); }
+            if cancelled() { return Err(SessionError::Cancelled); }
+            if Instant::now() >= end { return Err(SessionError::Timeout); }
+            state = self.0.ready.wait_timeout(state, Duration::from_millis(5)).unwrap().0;
+        }
+        Ok(())
+    }
+
     pub(crate) fn anchor(&self) -> Option<Instant> {
         self.0.playout.get().copied()
     }
@@ -547,6 +561,17 @@ mod tests {
 
     const KEY: [u8; 32] = [9; 32];
     const RATE_FRAMES: u64 = 96_000;
+
+    #[test]
+    fn room_readiness_is_cancellable_and_keeps_first_samples() {
+        let (producer, feed) = buffered_queue(48000);
+        assert_eq!(feed.wait_for_audio(&|| true), Err(SessionError::Cancelled));
+        producer.push(&[0.5, -0.5]).unwrap();
+        feed.wait_for_audio(&|| false).unwrap();
+        assert_eq!(feed.next(1, &|| false).unwrap().unwrap(), [0.5, -0.5]);
+        producer.finish();
+        feed.wait_for_audio(&|| false).unwrap();
+    }
 
     fn receiver() -> (TcpListener, BufferedStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

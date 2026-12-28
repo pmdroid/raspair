@@ -426,6 +426,9 @@ impl Session {
         if !clients.iter().all(Client::has_buffered) {
             return Err(SessionError::UnsupportedProfile);
         }
+        if clients[0].room_start.is_some() && std::env::var_os("AP2_ANCHOR_LEAD_MS").is_none() {
+            feed.wait_for_audio(&|| cancellation.is_cancelled() || interrupted())?;
+        }
         let guard = Deadline::new(self.socket.clone(), self.options.connection_timeout, cancellation.clone());
         for client in clients.iter_mut() {
             client.deadline = Some((guard.end, cancellation.clone()));
@@ -789,7 +792,7 @@ mod tests {
         Device { name: id.into(), host: id.into(), port: 7000, ipv4: None, ipv6: None, record, last_seen: 0 }
     }
 
-    fn member(ptp: Arc<crate::PtpClock>, mut reject_first_anchor: bool) -> (Client, FakeReceiver) {
+    fn member(ptp: Arc<crate::PtpClock>, reject_anchor: usize) -> (Client, FakeReceiver) {
         use std::io::{BufRead, Write};
         let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -799,6 +802,7 @@ mod tests {
             let mut writer = socket.try_clone().unwrap();
             let mut reader = std::io::BufReader::new(socket);
             let mut seen = Vec::new();
+            let mut anchors = 0;
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -818,8 +822,8 @@ mod tests {
                 std::io::Read::read_exact(&mut reader, &mut body).unwrap();
                 seen.push((line.split(' ').next().unwrap().to_string(), body));
                 let mut reply = Vec::new();
-                if reject_first_anchor && line.starts_with("SETRATEANCHORTIME ") {
-                    reject_first_anchor = false;
+                if line.starts_with("SETRATEANCHORTIME ") { anchors += 1; }
+                if reject_anchor != 0 && anchors == reject_anchor && line.starts_with("SETRATEANCHORTIME ") {
                     plist::to_writer_binary(&mut reply, &std::collections::BTreeMap::from([("status", -71976i64)])).unwrap();
                 }
                 let _ = write!(writer, "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n\r\n", reply.len());
@@ -861,7 +865,7 @@ mod tests {
             if device.record.device_id == "bb" {
                 (right.take().unwrap())()?;
             }
-            let (client, fake) = member(leader.and_then(Client::ptp_clock).unwrap_or_else(|| clock.clone()), false);
+            let (client, fake) = member(leader.and_then(Client::ptp_clock).unwrap_or_else(|| clock.clone()), 0);
             fakes.push(fake);
             let output = crate::profile::OutputProfile::of(&options.profile)?;
             let selection = Some(ProfileSelection { requested: output, effective: output, fallback: None });
@@ -891,27 +895,33 @@ mod tests {
     #[test]
     fn room_fast_start_rearms_both_speakers_if_the_follower_rejects() {
         if std::env::var_os("AP2_ANCHOR_LEAD_MS").is_some() { return; }
-        for reject in [false, true] {
+        use crate::client::RoomStart::{Cold, Warm};
+        for (start, reject, expected, count) in [
+            (Cold, 0, 2500, 2), (Cold, 1, 12500, 2), (Cold, 2, 12500, 3),
+            (Warm, 0, 500, 1), (Warm, 1, 12500, 2),
+        ] {
             let clock = Arc::new(crate::PtpClock::locked(0xfeed));
-            let (mut first, left) = member(clock.clone(), false);
+            let (mut first, left) = member(clock.clone(), 0);
             let (second, right) = member(clock.clone(), reject);
-            first.fast_room_start = true;
+            first.room_start = Some(start);
             let mut clients = [first, second];
-            let start = crate::client::arm_buffered_synchronized(&mut clients).unwrap();
-            let remaining = start.saturating_duration_since(Instant::now()).as_millis();
-            let expected = if reject { 12_500 } else { 5_000 };
-            assert!((expected - 1_000..=expected).contains(&remaining), "remaining {remaining} ms");
-            assert_eq!(clients[0].fast_room_start, !reject);
+            let local = crate::client::arm_buffered_synchronized(&mut clients).unwrap();
+            let remaining = local.saturating_duration_since(Instant::now()).as_millis();
+            assert!((expected / 2..=expected).contains(&remaining), "remaining {remaining} ms");
+            assert_eq!(clients[0].room_start, (reject == 0).then_some(Warm));
             drop(clients);
             let a = left.requests.join().unwrap();
             let b = right.requests.join().unwrap();
             assert_eq!(a, b, "both speakers must receive identical schedules");
-            let mut expected = vec!["RECORD", "FLUSHBUFFERED", "SETRATEANCHORTIME"];
-            if reject {
-                expected.push("SETRATEANCHORTIME");
-                assert_ne!(a[2].1, a[3].1);
-            }
-            assert_eq!(methods(&a), expected);
+            let mut methods_expected = vec!["RECORD", "FLUSHBUFFERED"];
+            methods_expected.extend(std::iter::repeat_n("SETRATEANCHORTIME", count));
+            assert_eq!(methods(&a), methods_expected);
+            let seconds: Vec<_> = a[2..].iter().map(|(_, body)| {
+                let v: plist::Value = plist::from_bytes(body).unwrap();
+                v.as_dictionary().unwrap()["networkTimeSecs"].as_unsigned_integer().unwrap()
+            }).collect();
+            if start == Cold && reject != 1 { assert!(seconds[1] < seconds[0]); }
+            if reject != 0 { assert!(seconds[count-1] > seconds[count-2]); }
         }
     }
 
